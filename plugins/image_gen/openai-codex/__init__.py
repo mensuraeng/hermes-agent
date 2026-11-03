@@ -1,16 +1,18 @@
 """OpenAI image generation — ChatGPT/Codex OAuth variant.
 
-Same catalog/tiers as the ``openai`` plugin (``gpt-image-2`` low/medium/high), posted to the
+Legacy catalog/tiers match the ``openai`` plugin (``gpt-image-2`` low/medium/high), posted to the
 Codex backend's native ``images/generations`` and ``images/edits`` endpoints, the same route the
 official Codex client uses (``codex-rs/ext/image-generation``). No ``OPENAI_API_KEY`` is needed.
 
-There is deliberately NO chat/host model here. An earlier version rode a Responses call with a
+There is deliberately NO chat/host model for legacy tiers. An earlier version rode a Responses call with a
 hosted ``image_generation`` tool on a pinned chat model (``gpt-5.5``): when OpenAI withdrew that id
 from an account cohort every image call 404'd while chat kept working (#105398, #107076), and the
 host model was free to answer in text instead of calling the tool. The native route has neither
 failure mode.
 
-The backend does not enforce ``model``/``quality``/``size`` — it accepts unknown model ids and
+Sunburst uses the previously validated Responses image tool route, isolated from the native
+legacy tiers. Its host model is only an image-tool host, not a conversational default.
+The native backend does not enforce ``model``/``quality``/``size`` — it accepts unknown model ids and
 returns its own quality/size (#107233). We send the catalog values and report what came back
 (``reported_quality``/``reported_size``) so a request that was not honoured is diagnosable.
 """
@@ -32,6 +34,18 @@ from plugins.image_gen._common import (
     resolve_static_model, size_for)
 
 logger = logging.getLogger(__name__)
+
+_SUNBURST_API_MODEL = "gpt-image-2.5-sunburst"
+_SUPPORTED_IMAGE_API_MODELS = frozenset({API_MODEL, _SUNBURST_API_MODEL})
+_CODEX_CHAT_MODEL = os.environ.get("HERMES_SUNBURST_HOST_MODEL", "gpt-6.1-sol")  # Image-tool host only (gpt-5.5 rejected by ChatGPT-account Codex since 10/2026); fail closed if unavailable.
+_MODELS = {
+    _SUNBURST_API_MODEL: {
+        "display": "GPT Image 2.5 Sunburst (High)", "speed": "varies",
+        "strengths": "Precision image generation and editing", "quality": "high",
+        "api_model": _SUNBURST_API_MODEL,
+    },
+    **{name: {**meta, "api_model": API_MODEL} for name, meta in GPT_IMAGE_2_TIERS.items()},
+}
 
 _MAX_ERROR_BODY_CHARS = 500
 
@@ -59,12 +73,12 @@ def _summarize_error_body(body: str) -> str:
     return text[:_MAX_ERROR_BODY_CHARS]
 
 
-def _resolve_model() -> tuple[str, dict[str, Any]]:
+def _resolve_model() -> Tuple[str, Dict[str, Any]]:
     return resolve_static_model(
-        GPT_IMAGE_2_TIERS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai-codex")
+        _MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai-codex")
 
 
-def _read_codex_credential() -> tuple[Optional[str], Optional[str]]:
+def _read_codex_credential() -> Tuple[Optional[str], Optional[str]]:
     """``(token, base_url)`` from one resolution (``agent.auxiliary_client`` owns expiry/pool/JWT):
     the image request goes to the host the token's credential routes to (pool row /
     ``model.base_url`` / profile override), never a default it does not belong to (#121486).
@@ -83,7 +97,7 @@ def _read_codex_credential() -> tuple[Optional[str], Optional[str]]:
 
 def _httpx_available() -> bool:
     try:
-        import httpx
+        import httpx  # noqa: F401
     except ImportError:
         return False
     return True
@@ -151,7 +165,7 @@ def _local_image_to_data_url(value: str) -> str:
         f"Image input path is not a supported image: {value}")
 
 
-def _to_input_image(value: str) -> dict[str, str]:
+def _to_input_image(value: str) -> Dict[str, str]:
     """Convert a URL/data URL/local path into an ``images[]`` entry for ``images/edits``."""
     candidate = (value or "").strip()
     if not candidate:
@@ -167,20 +181,23 @@ def _to_input_image(value: str) -> dict[str, str]:
 
 
 def _normalize_input_images(
-    image_url: Optional[str], reference_image_urls: Optional[list[str]]
-) -> list[dict[str, str]]:
+    image_url: Optional[str], reference_image_urls: Optional[List[str]]
+) -> List[Dict[str, str]]:
     values = collect_source_images(image_url, reference_image_urls, limit=_MAX_REFERENCE_IMAGES)
     return [_to_input_image(value) for value in values]
 
 
 def _build_image_request(
-    *, prompt: str, size: str, quality: str, input_images: Optional[list[dict[str, str]]] = None
-) -> tuple[str, dict[str, Any]]:
+    *, prompt: str, size: str, quality: str, input_images: Optional[List[Dict[str, str]]] = None,
+    api_model: str = API_MODEL,
+) -> Tuple[str, Dict[str, Any]]:
     """``(endpoint_path, json_body)`` — ``images/edits`` when sources are present, else
     ``images/generations``. Field set mirrors the official client's ``ImageGenerationRequest`` /
     ``ImageEditRequest``."""
-    body: dict[str, Any] = {
-        "prompt": prompt, "model": API_MODEL, "n": 1, "quality": quality, "size": size,
+    if api_model not in _SUPPORTED_IMAGE_API_MODELS:
+        raise ValueError(f"Unsupported Codex image API model: {api_model}")
+    body: Dict[str, Any] = {
+        "prompt": prompt, "model": api_model, "n": 1, "quality": quality, "size": size,
         "background": "opaque",
     }
     if input_images:
@@ -189,14 +206,133 @@ def _build_image_request(
     return "images/generations", body
 
 
+def _build_responses_payload(
+    *, prompt: str, size: str, quality: str, api_model: str,
+    input_images: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Restore the validated Sunburst request; never force hosted tool_choice on Codex."""
+    if api_model != _SUNBURST_API_MODEL or quality != "high":
+        raise ValueError("Sunburst Responses requires its exact model and high quality")
+    return {
+        "model": _CODEX_CHAT_MODEL, "store": False, "stream": True,
+        "instructions": (
+            "You are an assistant that must fulfill image generation and image editing "
+            "requests by using the image_generation tool when provided."),
+        "input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": prompt},
+            *[{"type": "input_image", "image_url": image["image_url"]}
+              for image in input_images or []],
+        ]}],
+        "tools": [{"type": "image_generation", "model": api_model, "size": size,
+                   "quality": quality, "output_format": "png", "background": "opaque",
+                   "partial_images": 0}],
+    }
+
+
+def _iter_sse_json(response: Any):
+    """Parse complete SSE data records, including multiline data and trailing records."""
+    event_name = None
+    data_lines: List[str] = []
+
+    def flush():
+        nonlocal event_name, data_lines
+        raw = "\n".join(data_lines).strip()
+        event, event_name, data_lines = event_name, None, []
+        if not raw or raw == "[DONE]":
+            return None
+        payload = json.loads(raw)
+        if isinstance(payload, dict) and event and "type" not in payload:
+            payload["type"] = event
+        return payload
+
+    for line in response.iter_lines():
+        if not line:
+            payload = flush()
+            if payload is not None:
+                yield payload
+        elif line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    payload = flush()
+    if payload is not None:
+        yield payload
+
+
+def _collect_image_b64(
+    token: str, *, prompt: str, size: str, quality: str, api_model: str,
+    base_url: str, input_images: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Sunburst only. No model/host fallback, no partial frames promoted to final."""
+    import httpx
+    from agent.codex_headers import codex_cloudflare_headers
+
+    base_url = base_url.strip().rstrip("/")
+    body = _build_responses_payload(
+        prompt=prompt, size=size, quality=quality, api_model=api_model, input_images=input_images)
+    headers = codex_cloudflare_headers(token, base_url=base_url)
+    headers.update({"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                    "Accept": "text/event-stream"})
+    timeout = httpx.Timeout(300.0, connect=30.0, read=300.0, write=60.0, pool=30.0)
+    final = None
+    completed = False
+    receipt: Dict[str, Any] = {"route": "responses", "image_source": None,
+                               "backend_internal_model_verified": False}
+    with httpx.Client(timeout=timeout, headers=headers) as http:
+        with http.stream("POST", f"{base_url}/responses", json=body) as response:
+            receipt.update(http_status=response.status_code,
+                           imagegen_request_id=response.headers.get("x-codex-imagegen-request-id"),
+                           request_id=response.headers.get("x-request-id"))
+            if response.status_code >= 400:
+                response.read()
+                raise RuntimeError(f"Codex Responses API returned HTTP {response.status_code}: "
+                                   f"{_summarize_error_body(response.text)}")
+            for event in _iter_sse_json(response):
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("type")
+                if kind in {"error", "response.failed", "response.incomplete"}:
+                    raise RuntimeError("Codex Sunburst stream failed or was incomplete")
+                if kind == "response.completed":
+                    completed = True
+                response_body = event.get("response")
+                if isinstance(response_body, dict):
+                    if response_body.get("id"):
+                        receipt["response_id"] = response_body["id"]
+                    if response_body.get("status") in {"failed", "incomplete", "cancelled"}:
+                        raise RuntimeError("Codex Sunburst response was not completed")
+                    items = (response_body.get("output") or []) if kind == "response.completed" else []
+                else:
+                    items = []
+                if kind == "response.output_item.done":
+                    items = [event.get("item")]
+                for item in items:
+                    if (isinstance(item, dict) and item.get("type") == "image_generation_call"
+                            and item.get("status") == "completed" and item.get("result")):
+                        reported_model = item.get("model")
+                        if reported_model and reported_model != api_model:
+                            raise RuntimeError("Codex returned a different image model; refusing downgrade")
+                        final = item["result"]
+                        receipt["reported_image_model"] = reported_model
+                        receipt["image_call_id"] = item.get("id")
+    if not completed or not isinstance(final, str) or not final:
+        raise RuntimeError("Codex Sunburst returned no completed final image; refusing downgrade")
+    receipt.update(image_source="final", data=[{"b64_json": final}])
+    return receipt
+
+
 def _post_image_request(
-    token: str, *, prompt: str, size: str, quality: str, input_images: Optional[list[dict[str, str]]] = None,
-    base_url: str,
-) -> dict[str, Any]:
-    """POST to the native Codex images endpoint; return the decoded JSON body plus
+    token: str, *, prompt: str, size: str, quality: str, input_images: Optional[List[Dict[str, str]]] = None,
+    base_url: str, api_model: str = API_MODEL,
+) -> Dict[str, Any]:
+    """Sunburst uses Responses; legacy tiers POST to native Codex images endpoints. Return
     ``imagegen_request_id`` (backend correlation id, for support tickets).
 
     ``base_url`` must come from the same resolution as ``token`` (``_read_codex_credential``)."""
+    if api_model == _SUNBURST_API_MODEL:
+        return _collect_image_b64(
+            token, prompt=prompt, size=size, quality=quality, input_images=input_images,
+            base_url=base_url, api_model=api_model)
     import httpx
     from agent.codex_headers import codex_cloudflare_headers
 
@@ -207,7 +343,8 @@ def _post_image_request(
         "Content-Type": "application/json",
         "x-codex-image-turn-id": str(uuid.uuid4()),
     })
-    path, body = _build_image_request(prompt=prompt, size=size, quality=quality, input_images=input_images)
+    path, body = _build_image_request(
+        prompt=prompt, size=size, quality=quality, input_images=input_images, api_model=api_model)
     timeout = httpx.Timeout(300.0, connect=30.0, read=300.0, write=60.0, pool=30.0)
     with httpx.Client(timeout=timeout, headers=headers) as http:
         response = http.post(f"{base_url}/{path}", json=body)
@@ -237,14 +374,14 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
 
     provider_id = "openai-codex"
     label = "OpenAI (Codex auth)"
-    models = GPT_IMAGE_2_TIERS
+    models = _MODELS
     default_model_id = DEFAULT_MODEL
     price = "varies"
 
     def is_available(self) -> bool:
         return bool(_read_codex_credential()[0]) and _httpx_available()
 
-    def get_setup_schema(self) -> dict[str, Any]:
+    def get_setup_schema(self) -> Dict[str, Any]:
         return {
             "name": "OpenAI (Codex auth)",
             "badge": "free",
@@ -258,20 +395,20 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
                 "if you haven't already. No API key needed."),
         }
 
-    def capabilities(self) -> dict[str, Any]:
+    def capabilities(self) -> Dict[str, Any]:
         return {"modalities": ["text", "image"], "max_reference_images": _MAX_REFERENCE_IMAGES}
 
     def generate(
         self, prompt: str, aspect_ratio: str = DEFAULT_ASPECT_RATIO, *,
-        image_url: Optional[str] = None, reference_image_urls: Optional[list[str]] = None,
+        image_url: Optional[str] = None, reference_image_urls: Optional[List[str]] = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> Dict[str, Any]:
         prompt = (prompt or "").strip()
         aspect = resolve_aspect_ratio(aspect_ratio)
         if not prompt:
             return prompt_required_error("openai-codex", aspect)
         token, base_url = _read_codex_credential()
-        if not token:
+        if not token or not base_url:
             return error_factory("openai-codex", aspect)(_NO_AUTH, "auth_required")
         if not _httpx_available():
             return error_factory("openai-codex", aspect)(
@@ -288,7 +425,7 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
         try:
             payload = _post_image_request(
                 token, prompt=prompt, size=size, quality=meta["quality"], input_images=input_images or None,
-                base_url=base_url)
+                base_url=base_url, api_model=meta["api_model"])
         except Exception as exc:
             logger.debug("Codex image generation failed", exc_info=True)
             return fail(f"OpenAI image generation via Codex auth failed: {exc}", "api_error")
@@ -299,7 +436,20 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
             return fail("Codex images API response contained no image data", "empty_response")
 
         try:
-            pixel_size = _png_pixel_size(base64.b64decode(b64))
+            raw = base64.b64decode(b64, validate=True)
+            pixel_size = _png_pixel_size(raw)
+            if tier_id == _SUNBURST_API_MODEL and not pixel_size:
+                raise ValueError("Sunburst final result is not a PNG")
+            if tier_id == _SUNBURST_API_MODEL:
+                from io import BytesIO
+                from PIL import Image
+
+                with Image.open(BytesIO(raw)) as image:
+                    if image.format != "PNG":
+                        raise ValueError("Sunburst final result is not a PNG")
+                    image.verify()
+                with Image.open(BytesIO(raw)) as image:
+                    image.load()
             saved_path = save_b64_image(b64, prefix=f"openai_codex_{tier_id}")
         except Exception as exc:
             return fail(f"Could not save image to cache: {exc}", "io_error")
@@ -311,6 +461,14 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
                 "requested_size": size, "pixel_size": pixel_size,
                 "reported_quality": payload.get("quality"), "reported_size": payload.get("size"),
                 "imagegen_request_id": payload.get("imagegen_request_id"),
+                "requested_api_model": meta["api_model"],
+                "route": payload.get("route", "native-images"),
+                "image_source": payload.get("image_source", "final"),
+                "request_id": payload.get("request_id"), "response_id": payload.get("response_id"),
+                "image_call_id": payload.get("image_call_id"),
+                "reported_image_model": payload.get("reported_image_model"),
+                "http_status": payload.get("http_status"),
+                "backend_internal_model_verified": False,
             })
 
 
