@@ -24,10 +24,10 @@ import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync, writeFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
 import { createInterface } from 'node:readline/promises';
@@ -36,6 +36,7 @@ import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, 
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
+import { makeAuditors } from './readonly_audit_local.js';
 import {
   addMentions,
   buildPollPayload,
@@ -271,6 +272,14 @@ function emitDebugEvent(payload) {
 }
 
 mkdirSync(SESSION_DIR, { recursive: true });
+
+// Read-only audit is intentionally best-effort and precedes admission filters:
+// it preserves inbound/outbound evidence without changing gateway routing.
+const READONLY_AUDIT_PATH = process.env.WHATSAPP_READONLY_AUDIT_PATH || path.join(SESSION_DIR, 'readonly-messages.jsonl');
+const READONLY_AUDIT_ENABLED = (process.env.WHATSAPP_READONLY_AUDIT_ENABLED || 'true').toLowerCase() !== 'false';
+const __audit = makeAuditors({ auditPath: READONLY_AUDIT_PATH, enabled: READONLY_AUDIT_ENABLED });
+function auditMessageForLeonard(msg, content, chatId, senderId, isGroup) { __audit.message(msg, content, chatId, senderId, isGroup); }
+function auditUpdateForLeonard(key, update) { __audit.update(key, update); }
 
 // Build LID → phone reverse map from session files (lid-mapping-{phone}.json)
 function buildLidMap() {
@@ -585,6 +594,7 @@ async function startSocket() {
   });
 
   sock.ev.on('messages.update', async (updates) => {
+    for (const { key, update } of updates || []) auditUpdateForLeonard(key, update);
     for (const { key, update } of updates || []) {
       if (update?.status !== undefined) enqueueDeliveryStatus({ key, update });
       if (!update?.pollUpdates) continue;
@@ -639,6 +649,26 @@ async function startSocket() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
+    // Audit precedes every intake filter; sink failures never change routing.
+    for (const msg of messages || []) {
+      const chatId = msg?.key?.remoteJid || '';
+      const senderId = msg?.key?.participant || chatId;
+      auditMessageForLeonard(msg || {}, msg?.message ? getMessageContent(msg) : null, chatId, senderId, chatId.endsWith('@g.us'));
+      // Optional local transcription for direct inbound audio only; no forwarding or typing.
+      try {
+        const auditAudioDir = process.env.WHATSAPP_AUDIT_AUDIO_DIR || '';
+        const content = msg?.message ? getMessageContent(msg) : null;
+        if (auditAudioDir && READONLY_AUDIT_ENABLED && content?.audioMessage && !msg?.key?.fromMe && !chatId.endsWith('@g.us')) {
+          downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }).then((buffer) => {
+            mkdirSync(auditAudioDir, { recursive: true });
+            const file = path.join(auditAudioDir, `${(msg.key.id || 'aud').replace(/[^A-Za-z0-9_-]/g, '')}.ogg`);
+            writeFileSync(file, buffer, { mode: 0o600 });
+            const record = { ts: new Date().toISOString(), id: msg.key?.id || '', accountKey: 'default', fromMe: false, chatId, senderId, isGroup: false };
+            spawn('/usr/bin/python3', [path.join(process.env.HOME || '', '.hermes/scripts/whatsapp_audio_transcribe_audit.py'), file, READONLY_AUDIT_PATH, JSON.stringify(record)], { detached: true, stdio: 'ignore' }).unref();
+          }).catch((err) => console.warn('[bridge] audio download failed:', err?.message));
+        }
+      } catch (err) { console.warn('[bridge] audio audit hook failed:', err?.message); }
+    }
     if (type !== 'notify' && type !== 'append') return;
 
     const botIds = Array.from(new Set([
@@ -1273,6 +1303,7 @@ app.get('/health', (req, res) => {
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
     capabilities: { outboundMentions: true },
+    audit: __audit.health(),
   });
 });
 
