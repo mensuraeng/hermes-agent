@@ -35,14 +35,21 @@ from plugins.image_gen._common import (
 
 logger = logging.getLogger(__name__)
 
-_SUNBURST_API_MODEL = "gpt-image-2.5-sunburst"
-_SUPPORTED_IMAGE_API_MODELS = frozenset({API_MODEL, _SUNBURST_API_MODEL})
+_SUNBURST_API_MODEL = "gpt-image-2.6-sunburst"  # current default (Alê, 08/11/2026)
+_SUNBURST_LEGACY_API_MODEL = "gpt-image-2.5-sunburst"  # kept selectable for rollback by config only
+_SUNBURST_API_MODELS = frozenset({_SUNBURST_API_MODEL, _SUNBURST_LEGACY_API_MODEL})
+_SUPPORTED_IMAGE_API_MODELS = frozenset({API_MODEL, *_SUNBURST_API_MODELS})
 _CODEX_CHAT_MODEL = os.environ.get("HERMES_SUNBURST_HOST_MODEL", "gpt-6.1-sol")  # Image-tool host only (gpt-5.5 rejected by ChatGPT-account Codex since 10/2026); fail closed if unavailable.
 _MODELS = {
     _SUNBURST_API_MODEL: {
-        "display": "GPT Image 2.5 Sunburst (High)", "speed": "varies",
+        "display": "GPT Image 2.6 Sunburst (High)", "speed": "varies",
         "strengths": "Precision image generation and editing", "quality": "high",
         "api_model": _SUNBURST_API_MODEL,
+    },
+    _SUNBURST_LEGACY_API_MODEL: {
+        "display": "GPT Image 2.5 Sunburst (High)", "speed": "varies",
+        "strengths": "Precision image generation and editing", "quality": "high",
+        "api_model": _SUNBURST_LEGACY_API_MODEL,
     },
     **{name: {**meta, "api_model": API_MODEL} for name, meta in GPT_IMAGE_2_TIERS.items()},
 }
@@ -74,8 +81,29 @@ def _summarize_error_body(body: str) -> str:
 
 
 def _resolve_model() -> Tuple[str, Dict[str, Any]]:
+    _reject_unknown_sunburst()
     return resolve_static_model(
         _MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai-codex")
+
+
+def _reject_unknown_sunburst() -> None:
+    """Fail closed: when the *effective* requested id (same precedence as resolve_static_model:
+    env → image_gen.openai-codex.model → image_gen.model) is a Sunburst id this build does not
+    know, refuse instead of silently falling through to the native gpt-image-2 default.
+    A known id earlier in the precedence wins and stops the scan."""
+    from plugins.image_gen._common import load_image_gen_config
+
+    cfg = load_image_gen_config() or {}
+    scoped = cfg.get("openai-codex")
+    requested = [os.environ.get("OPENAI_IMAGE_MODEL"),
+                 scoped.get("model") if isinstance(scoped, dict) else None, cfg.get("model")]
+    for value in requested:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if value in _MODELS:  # exact match, same as resolve_static_model (no strip)
+            return
+        if "sunburst" in value.lower():
+            raise ValueError(f"Unsupported Sunburst image model {value!r}; refusing downgrade")
 
 
 def _read_codex_credential() -> Tuple[Optional[str], Optional[str]]:
@@ -211,7 +239,7 @@ def _build_responses_payload(
     input_images: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Restore the validated Sunburst request; never force hosted tool_choice on Codex."""
-    if api_model != _SUNBURST_API_MODEL or quality != "high":
+    if api_model not in _SUNBURST_API_MODELS or quality != "high":
         raise ValueError("Sunburst Responses requires its exact model and high quality")
     return {
         "model": _CODEX_CHAT_MODEL, "store": False, "stream": True,
@@ -329,7 +357,7 @@ def _post_image_request(
     ``imagegen_request_id`` (backend correlation id, for support tickets).
 
     ``base_url`` must come from the same resolution as ``token`` (``_read_codex_credential``)."""
-    if api_model == _SUNBURST_API_MODEL:
+    if api_model in _SUNBURST_API_MODELS:
         return _collect_image_b64(
             token, prompt=prompt, size=size, quality=quality, input_images=input_images,
             base_url=base_url, api_model=api_model)
@@ -414,7 +442,10 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
             return error_factory("openai-codex", aspect)(
                 "httpx Python package not installed (pip install httpx)", "missing_dependency")
 
-        tier_id, meta = _resolve_model()
+        try:
+            tier_id, meta = _resolve_model()
+        except ValueError as exc:
+            return error_factory("openai-codex", aspect)(str(exc), "unsupported_model")
         size = size_for(aspect)
         fail = error_factory("openai-codex", aspect, model=tier_id, prompt=prompt)
         try:
@@ -438,9 +469,9 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
         try:
             raw = base64.b64decode(b64, validate=True)
             pixel_size = _png_pixel_size(raw)
-            if tier_id == _SUNBURST_API_MODEL and not pixel_size:
+            if tier_id in _SUNBURST_API_MODELS and not pixel_size:
                 raise ValueError("Sunburst final result is not a PNG")
-            if tier_id == _SUNBURST_API_MODEL:
+            if tier_id in _SUNBURST_API_MODELS:
                 from io import BytesIO
                 from PIL import Image
 
