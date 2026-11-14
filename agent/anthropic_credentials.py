@@ -340,6 +340,10 @@ def _keychain_mirror_command(account: str, payload: dict[str, Any]) -> tuple[lis
 
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8").hex()
     line = f"add-generic-password -U -a {quoted(account)} -s {quoted(_CLAUDE_CODE_KEYCHAIN_SERVICE)} -X {encoded}\n"
+    # security -i truncates long input lines (~4 KiB), including hex JSON (#123184).
+    # Bound bytes as well as characters: the account can contain non-ASCII text.
+    if len(line.encode("utf-8")) > 4000:
+        raise ValueError("Keychain mirror command exceeds 4000-byte safe limit")
     return ["security", "-i"], line
 
 
@@ -608,17 +612,38 @@ def _mirror_claude_code_credentials_to_keychain(
         if not isinstance(oauth, dict) or oauth.get("refreshToken") != spent_refresh_token:
             logger.debug("Keychain mirror skipped: item does not hold the pair that was just rotated")
             return
-        argv, line = _keychain_mirror_command(
-            account, _merge_keychain_credential_payload(existing, access_token, refresh_token, expires_at_ms))
-        result = subprocess.run(
-            argv, input=line, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-            check=False,
-        )
+        payload = _merge_keychain_credential_payload(existing, access_token, refresh_token, expires_at_ms)
+        try:
+            argv, line = _keychain_mirror_command(account, payload)
+        except ValueError:
+            # Keep login metadata; omit unrelated MCP OAuth rather than truncate JSON.
+            payload = {"claudeAiOauth": payload["claudeAiOauth"]}
+            argv, line = _keychain_mirror_command(account, payload)
+            logger.warning("Keychain mirror: oversized payload; mirroring claudeAiOauth only")
+        for attempt in range(2):
+            result = subprocess.run(
+                argv, input=line, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                check=False,
+            )
+            verified = _find_claude_code_keychain_item()
+            if verified == (account, payload):
+                return
+            logger.warning("Keychain mirror read-back failed (rc=%s)", result.returncode)
+            if verified is not None:
+                read_account, read_payload = verified
+                read_oauth = read_payload.get("claudeAiOauth")
+                if (read_account != account or not isinstance(read_oauth, dict)
+                        or read_oauth.get("refreshToken") not in (spent_refresh_token, refresh_token)):
+                    # Another login/rotation won the race: never overwrite it to repair ours.
+                    return
+            if attempt == 0:
+                payload = {"claudeAiOauth": payload["claudeAiOauth"]}
+                argv, line = _keychain_mirror_command(account, payload)
+        logger.error("Keychain mirror unverified after compact retry; credential file remains authoritative")
     except Exception as e:  # the file commit already succeeded; a Keychain hiccup must not fail the rotation
-        logger.debug("Keychain mirror skipped (%s)", e)
+        # Never interpolate exception/transport text: it can contain the secret stdin.
+        logger.warning("Keychain mirror skipped (%s)", type(e).__name__)
         return
-    if result.returncode != 0:
-        logger.debug("Keychain mirror failed (rc=%s): %s", result.returncode, (result.stderr or "").strip()[:200])
 
 
 # ── Resolution ──
