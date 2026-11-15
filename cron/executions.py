@@ -30,7 +30,13 @@ logger = logging.getLogger(__name__)
 # that temporarily enter another profile cannot leak that profile's records into the import-time
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
-MAX_TERMINAL_EXECUTIONS = 1000
+# How many terminal attempts the ledger keeps. The bound is a ledger-size guard, but a FIXED
+# count cannot know the install's rate: at ~400 runs/hour (this host, Nov 2026) 1000 rows is ~2.5h of
+# history, and this ledger is the ONLY place a cron error surfaces — failures never reach the
+# gateway log, so a silently failing or paused job becomes undiagnosable within a day.
+# Env override lets the bound match the real rate; 0 or a negative value prunes everything
+# terminal, which is the documented way to opt out of keeping history at all.
+MAX_TERMINAL_EXECUTIONS = int(os.environ.get("HERMES_CRON_MAX_TERMINAL_EXECUTIONS") or 300000)  # ~30 days, ~60 MB
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 # Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
