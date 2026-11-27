@@ -16,6 +16,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 ARQ = Path(os.path.expanduser("~/.hermes/state/telegram-grupos-novos.jsonl"))
+_VISTOS: set = set()
 
 
 def _donos() -> set:
@@ -45,5 +46,15 @@ def registrar(update) -> None:
         if msg is not None and getattr(msg, "migrate_to_chat_id", None):
             _gravar({"evento": "migrado", "de": str(msg.chat.id),
                      "chat_id": str(msg.migrate_to_chat_id), "titulo": msg.chat.title or ""})
+            return
+        # Dono escreveu num grupo: cobre grupos em que o bot entrou antes deste carry
+        # (o aviso de entrada se perdeu). Uma linha por grupo por processo.
+        if msg is not None and getattr(msg, "chat", None) is not None \
+                and msg.chat.type in ("group", "supergroup") \
+                and getattr(msg, "from_user", None) is not None \
+                and str(msg.from_user.id) in _donos() and str(msg.chat.id) not in _VISTOS:
+            _VISTOS.add(str(msg.chat.id))
+            _gravar({"evento": "mensagem_dono", "chat_id": str(msg.chat.id),
+                     "titulo": msg.chat.title or ""})
     except Exception:  # nunca derruba a admissão
         logger.warning("[Telegram] novos_grupos: falha ao registrar", exc_info=True)
