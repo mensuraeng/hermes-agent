@@ -352,6 +352,9 @@ class TelegramApplication(Application):
         bot_id = self.bot.id
         key = f"{bot_id}:{update.update_id}"
         _load_receipts(self.adapter, bot_id)
+        # Carry Arco 27/11/2026: grupo novo/migrado do dono vai para a fila de liberação.
+        from .novos_grupos import registrar as _registrar_grupo
+        _registrar_grupo(update)
         # Dispatch happened even when preparation fails before the group-99 observer.
         self.adapter._updates_dispatched_total += 1
         seen = self.adapter._seen_update_ids
