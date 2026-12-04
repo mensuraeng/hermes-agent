@@ -1,5 +1,6 @@
 """Admission-owned production exec; observers never own the worker lifetime."""
 import asyncio
+import contextlib
 from contextlib import contextmanager, suppress
 from collections import deque
 from dataclasses import asdict, replace
@@ -297,10 +298,12 @@ class ManagedWorker:
             stopper.cancel()
             arrived.cancel()
 
-    def interrupt(self, message=None):
-        """The ``interrupt(message=None)`` ABI ``request_hard_interrupt`` falls back to; the worker
-        takes no message, only Stop."""
-        self.control({'type': 'stop'})
+    def interrupt(self, message=None, **_):
+        """The agent interrupt ABI (``interrupt(message=None)``): shutdown reaches an adopted worker
+        through ``request_hard_interrupt``. A lost or backpressured worker has nothing left to stop
+        here (``control`` latched ``stop`` first), and raising would abort the gateway's shutdown."""
+        with contextlib.suppress(AuthorityRefusal):
+            self.control({'type': 'stop'})
 
     def respond(self, kind, prompt_id, value):
         self.control({'type': kind, 'prompt_id': prompt_id, 'value': value})

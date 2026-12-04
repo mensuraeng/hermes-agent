@@ -620,5 +620,13 @@ def restore_native_media(references):
                     raise ValueError('changed media bytes')
             paths.append(str(path))
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise AuthorityRefusal('storage_unavailable') from exc
+        # ``field='media'``: every check above only re-READS bytes a capture already committed, so
+        # its refusal is permanent for this admission — the file is missing (an interrupted capture
+        # leaves the sha256 directory empty), truncated, altered, or the reference is malformed, and
+        # reading it again cannot change that. A writer-patience or full-disk ``storage_unavailable``
+        # IS transient, which is why the wire code stays the same and the distinction rides on the
+        # field: the FIFO's claim loop reads it to refuse this head instead of pausing on it forever.
+        # ``detail`` carries the check's own words (never the path: it goes out on the wire).
+        raise AuthorityRefusal('storage_unavailable', field='media',
+                               detail=str(exc) if isinstance(exc, ValueError) else type(exc).__name__) from exc
     return paths

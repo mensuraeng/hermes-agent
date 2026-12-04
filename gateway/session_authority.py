@@ -1328,7 +1328,14 @@ class SessionAuthority:
                         from gateway.session_unattended_unknown import settle_unattended_unknown
                         if await settle_unattended_unknown(self, ref):
                             continue
-                    if exc.reason == 'admission_conflict':
+                    # Unreadable captured media (``field='media'``) is the same shape of verdict: it
+                    # fails this claim and every later one alike, so pausing on it strands the FIFO for
+                    # good — the queued followers are saved but never answered, and the ingress notice
+                    # goes out only once per episode, so the chat simply falls silent. One interrupted
+                    # attachment download silenced a Telegram DM for hours this way. The double read
+                    # below is what keeps a merely transient storage error from losing a message.
+                    if exc.reason == 'admission_conflict' or (
+                            exc.reason == 'storage_unavailable' and exc.field == 'media'):
                         # A verdict on the head alone (its route or binding moved under it) that every drain
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same
                         # head conflicted twice, read after each: never a successor a cancel advanced to.

@@ -360,6 +360,25 @@ def resolve_shutdown_watchdog_delay(
     return _coerce_float(drain_timeout, 0.0) + grace
 
 
+def _write_main_loop_tasks(fh) -> None:
+    """faulthandler stops at 100 threads and the main thread is listed last, so on a busy gateway the
+    one stack that says where shutdown is wedged is cut. Write it, and the loop's pending tasks."""
+    import traceback
+    frame = sys._current_frames().get(threading.main_thread().ident)
+    fh.write("--- main thread ---\n" + "".join(traceback.format_stack(frame)) if frame else "(no main frame)\n")
+    loop = None
+    while frame is not None and loop is None:
+        if frame.f_code.co_name == "run_forever":
+            loop = frame.f_locals.get("self")
+        frame = frame.f_back
+    if loop is not None:
+        fh.write("--- pending asyncio tasks ---\n")
+        for task in list(asyncio.all_tasks(loop)):  # racy from this thread; the caller suppresses
+            fh.write(f"{task.get_name()}: {task.get_coro()!r}\n")
+            task.print_stack(limit=6, file=fh)
+    fh.flush()
+
+
 def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[dict[str, Any]],
                          event: str = "shutdown_watchdog_fired",
                          loop_thread_id: Optional[int] = None) -> None:
@@ -390,6 +409,7 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
             fh.write("(faulthandler.dump_traceback failed)\n")
         fh.write("--- end dump ---\n")
         fh.flush()
+        _write_main_loop_tasks(fh)
     with contextlib.suppress(Exception):  # stderr too: journald/launchd get it if disk is wedged
         # The loop section goes to stderr as well: with the disk wedged, journald/launchd keep only
         # this copy.
