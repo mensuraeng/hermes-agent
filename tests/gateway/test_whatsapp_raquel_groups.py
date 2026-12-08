@@ -371,7 +371,7 @@ def test_sensitive_content_detection():
     for t in ("O preço fica R$ 10 mil", "PROPOSTA segue", "orçamento revisado", "o prazo é sexta",
               "me comprometo a entregar", "damos desconto", "Relatório anexado na pasta", "ok"):
         assert sensitive(t), t
-    for t in ("Bom dia, equipe", "Recebido, obrigada.", "", None):
+    for t in ("Bom dia, equipe", "Recebido, obrigada."):
         assert not sensitive(t), t
 
 
@@ -541,3 +541,43 @@ async def test_r2_f8_standalone_dm_is_refused_inside_raquel_turn(env, monkeypatc
     finally:
         hermes_scope.pop_state(tok)
         secret_scope.reset_multiplex_context(mtok)
+
+
+# ── revisão independente 3 (A, C) ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_r3_a_unicode_content_is_never_courtesy(env, monkeypatch):
+    from plugins.platforms.whatsapp.group_guard import sensitive
+    for t in ("￥五百", "💰١٠٠", "￥５００", "💰⑤⓪⓪", "五百", "٣", "€", "👍", "Ｂｏｍ ｄｉａ", "Bom dia 🙂",
+              "Добрый день", "", "   ", "!!", None):
+        assert sensitive(t), repr(t)
+    for t in ("Bom dia, pessoal!", "Olá, equipe", "Agradeço!", "*Bom dia*"):
+        assert not sensitive(t), t  # Latin letters with accents on allowlisted words still pass
+    _unlock(env)
+    adapter, calls, _ = _adapter(monkeypatch)
+    for t in ("￥五百", "💰١٠٠"):
+        r = await adapter.send(GESTAO, t)
+        assert not r.success and "sensível" in r.error, t
+    await _drain()
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_r3_c_same_adapter_concurrent_sends_take_distinct_ticks(env, monkeypatch):
+    import plugins.platforms.whatsapp.adapter as mod
+    from plugins.platforms.whatsapp.group_guard import GroupRhythm
+    _unlock(env)
+    adapter, calls, _ = _adapter(monkeypatch)
+    adapter._group_rhythm = GroupRhythm(clock=lambda: 1000.0, rng=lambda a, b: 240.0)
+    waits, real_sleep = [], asyncio.sleep
+
+    async def fake_sleep(sec):
+        waits.append(sec)
+        await real_sleep(0)
+    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
+    out = await asyncio.gather(adapter.send(GESTAO, "Bom dia"), adapter.send(GESTAO, "Boa tarde"))
+    monkeypatch.setattr(mod.asyncio, "sleep", real_sleep)
+    await _drain()
+    assert all(r.success for r in out) and len(calls) == 2
+    assert sorted(waits[:2]) == [240.0, 300.0]  # one batch per group per minute, same instance included

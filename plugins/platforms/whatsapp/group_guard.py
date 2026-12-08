@@ -74,11 +74,27 @@ _SAFE = frozenset(
     " obrigadas agradeco recebido recebida recebidos recebidas anotado anotada ciente".split())
 
 
+_PUNCT = frozenset(" \t\n.,!?;:-'\"()…*_~")
+
+
 def sensitive(text: str) -> bool:
-    """Anything beyond greetings/acknowledgements (price, deadline, commitment...) needs Alê's OK."""
-    plain = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
-    words = re.findall(r"\w+", plain)
-    return bool(words) and (any(c.isdigit() for c in plain) or not set(words) <= _SAFE)
+    """Anything beyond greetings/acknowledgements (price, deadline, commitment...) needs Alê's OK.
+
+    No destructive normalization (revisão 3): each character must be a basic Latin letter (accents
+    allowed, per character, via NFD), whitespace or plain punctuation. Any other character (Unicode
+    digit, currency, CJK, emoji, Cyrillic, fullwidth...) makes the message sensitive, and so does a
+    message with no word at all."""
+    plain = []
+    for c in str(text or "").lower():
+        base = unicodedata.normalize("NFD", c)
+        if c in _PUNCT:
+            plain.append(" ")
+        elif "a" <= base[0] <= "z" and all(unicodedata.category(m) == "Mn" for m in base[1:]):
+            plain.append(base[0])
+        else:
+            return True
+    words = "".join(plain).split()
+    return not words or not set(words) <= _SAFE
 
 
 class GroupRhythm:
@@ -96,9 +112,8 @@ class GroupRhythm:
         self.path = Path(path) if path else None
         self.clock = clock or (time.time if self.path else time.monotonic)
         self.idle_end, self.first, self.tick, self.rng = idle_end, first, tick, rng
-        # chat -> [anchor (first reply due), last activity, reserved send time, reserving instance]
+        # chat -> [anchor (first reply due), last activity, reserved send time]
         self._state: dict[str, list[float]] = {}
-        self._owner = float(int.from_bytes(os.urandom(6), "big"))  # one id per process/instance
 
     @contextmanager
     def _synced(self):
@@ -149,16 +164,17 @@ class GroupRhythm:
     def send_wait(self, chat: str, tick: bool = False) -> float:
         """Seconds a send to *chat* must wait (a proactive send opens a conversation). ``tick=True``
         (out-of-band sender) also aligns an active conversation to its next 1-min check. The send time is
-        reserved in the shared state: another instance (gateway vs sender) gets a later tick, never the same."""
+        reserved in the shared state: any later send (same instance, another task, gateway or sender) gets
+        a later tick, never the same one: one batch per group per minute."""
         with self._synced():
             if not self._active(chat):
                 self._start(chat)
             st, now = self._state[chat], self.clock()
             due = now + (self._delay(chat) if tick else max(0.0, st[0] - now))
-            reserved, owner = (st[2], st[3]) if len(st) > 3 else (-math.inf, None)
-            if owner != self._owner:  # another sender holds this tick: take the next one (one reply per tick)
-                due = max(due, reserved + self.tick)
-            self._state[chat] = st[:2] + [max(due, reserved), self._owner]  # reserved before anyone sleeps
+            reserved = st[2] if len(st) > 2 else -math.inf
+            # ponytail: a reply split in chunks also waits a tick per chunk (slower, never faster)
+            due = max(due, reserved + self.tick)  # this tick is taken: the next one
+            self._state[chat] = st[:2] + [due]  # reserved before anyone sleeps
             return due - now
 
     def touch(self, chat: str) -> None:
