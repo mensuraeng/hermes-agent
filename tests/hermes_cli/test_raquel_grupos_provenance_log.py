@@ -47,6 +47,7 @@ def test_discovery_logs_raquel_grupos_provenance(tmp_path, monkeypatch, caplog):
     [line] = [r.getMessage() for r in caplog.records if "raquel_grupos procedência" in r.getMessage()]
     real = os.path.realpath(plugin)
     init = os.path.realpath(plugin / "__init__.py")
+    assert line.startswith(f"raquel_grupos procedência: pid={os.getpid()} ")  # liga a linha ao PID servido
     assert f"realpath={real}" in line
     assert f"sha_plugin={sha}" in line and f"sha_manifesto={sha}" in line
     assert f"raquel_grupos_a={init}" in line and f"raquel_grupos_b={init}" in line

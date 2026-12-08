@@ -792,7 +792,7 @@ sys.modules[PluginContext.__module__].PluginManager = PluginManager
 
 def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None:
     """Carry (Raquel nos grupos): registra em INFO, na partida, de onde vieram os comandos ``raquel_grupos_*``
-    deste processo: realpath do plugin ``raquel-grupos``, sha da listagem dos arquivos (formato e ``sha do
+    deste processo (pid, para ligar a linha ao PID servido): realpath do plugin ``raquel-grupos``, sha da listagem dos arquivos (formato e ``sha do
     plugin`` do verificador), sha do manifesto ``raquel_grupos_plugin.sha256`` ao lado do plugin e o arquivo de
     origem de cada handler registrado. O checklist do Leonard compara esta linha com o passo 2. Só hashes e
     caminhos; nunca falha a descoberta."""
@@ -817,8 +817,8 @@ def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None
         handlers = sorted(
             f"{e.name}={os.path.realpath(inspect.getsourcefile(e.handler) or '?')}"
             for e in registry.get_all_entries() if e.name.startswith("raquel_grupos_") or e.toolset == "raquel_grupos")
-        logger.info("raquel_grupos procedência: realpath=%s sha_plugin=%s sha_manifesto=%s handlers=%s",
-                    root, sha_plugin, sha_manifesto, ",".join(handlers))
+        logger.info("raquel_grupos procedência: pid=%d realpath=%s sha_plugin=%s sha_manifesto=%s handlers=%s",
+                    os.getpid(), root, sha_plugin, sha_manifesto, ",".join(handlers))
     except Exception as exc:
         logger.warning("raquel_grupos procedência: não registrada (%s)", type(exc).__name__)
 
