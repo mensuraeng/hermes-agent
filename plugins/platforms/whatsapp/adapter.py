@@ -1230,11 +1230,26 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         from .group_guard import LOCK_ERROR
         return str(result.error or "").startswith(LOCK_ERROR) or super()._send_retry_is_final(result)
 
-    def _group_mirror(self, text: str) -> None:
-        """Fire-and-forget copy of *text* to the configured Telegram topic (no-op when unset)."""
+    def _raquel_grupo(self, chat_id: str) -> str:
+        """Short allowlist name of *chat_id* for INFO logs: its profile route name minus "<profile>-"."""
+        from gateway.profile_routing import match_profile_route
+        from gateway.run import _gateway_runner_ref
+        runner, profile = _gateway_runner_ref(), getattr(self, "_group_mirror_profile", None)
+        route = match_profile_route(getattr(getattr(runner, "config", None), "profile_routes", None) or [],
+                                    "whatsapp", chat_id=chat_id) if runner and profile else None
+        return route.name.removeprefix(f"{profile}-") if route and route.profile == profile else "?"
+
+    def _raquel_log(self, event: str, chat_id: str, extra: str = "") -> None:
+        """Stable INFO line, prefix "raquel_grupos:" (counted by Leonard's script); the chat goes hashed."""
+        from gateway.platforms.helpers import hash_for_log
+        logger.info("raquel_grupos: %s grupo=%s chat=%s%s", event, self._raquel_grupo(chat_id), hash_for_log(chat_id), extra)
+
+    def _group_mirror(self, text: str, chat_id: Optional[str] = None) -> None:
+        """Fire-and-forget copy of *text* to the configured Telegram topic (no-op when unset).
+        With *chat_id* (a reply sent to that group) a confirmed copy is logged as "cópia 58 confirmada"."""
         if not getattr(self, "_group_mirror_target", None):
             return
-        task = asyncio.get_running_loop().create_task(self._group_mirror_send(text))
+        task = asyncio.get_running_loop().create_task(self._group_mirror_send(text, chat_id))
         tasks = self._background_tasks
         tasks.add(task)
         task.add_done_callback(tasks.discard)
@@ -1245,7 +1260,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         runner = _gateway_runner_ref()
         return runner._authorization_adapter(Platform.TELEGRAM, self._group_mirror_profile) if runner else None
 
-    async def _group_mirror_send(self, text: str) -> bool:
+    async def _group_mirror_send(self, text: str, chat_id: Optional[str] = None) -> bool:
         chat, thread = self._group_mirror_target
         try:
             tg = self._group_mirror_adapter()
@@ -1259,6 +1274,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if not (result.success and result.message_id):
             logger.warning("[%s] WhatsApp group mirror not confirmed: %s", self.name, result.error or "no message id")
             return False
+        if chat_id:
+            self._raquel_log("cópia 58 confirmada", chat_id)
         return True
 
     def _group_track_sent(self, chat_id: str, result: SendResult, text: str) -> None:
@@ -1266,7 +1283,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if chat_id not in getattr(self, "_group_send_chats", frozenset()):
             return
         mid = str(result.message_id or "")
-        self._group_mirror(f"✅ Resposta enviada — grupo {chat_id} (messageId {mid or '—'})\n\n{text}")
+        self._group_mirror(f"✅ Resposta enviada — grupo {chat_id} (messageId {mid or '—'})\n\n{text}", chat_id)
         if not mid:
             self._group_mirror(f"⚠️ Conferência falhou: o bridge não devolveu messageId do envio ao grupo {chat_id}.")
             return
@@ -1282,6 +1299,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         acked = mid in self._group_acked
         self._group_acked.discard(mid)
         if chat_id and not acked:
+            self._raquel_log("readback concluído", chat_id, " status=sem_confirmacao")
             self._group_mirror(f"⚠️ Conferência falhou: messageId {mid} (grupo {chat_id}) sem confirmação de entrega "
                                f"do bridge em {int(self._group_confirm_timeout)}s.")
 
@@ -1291,16 +1309,20 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if not pending or mid not in pending:
             return
         if data.get("status") != "error":  # keep watching until the deadline: an error may follow the ack
+            if mid not in self._group_acked:
+                self._raquel_log("readback concluído", pending[mid], f" status={data.get('status')}")
             self._group_acked.add(mid)
             return
         chat_id = pending.pop(mid)
         self._group_acked.discard(mid)
+        self._raquel_log("readback concluído", chat_id, " status=error")
         self._group_mirror(f"⚠️ Conferência falhou: o WhatsApp devolveu erro para messageId {mid} (grupo {chat_id}).")
 
     def _group_mirror_inbound(self, data: dict[str, Any]) -> None:
         chat_id = str(data.get("chatId") or "")
         if chat_id not in getattr(self, "_group_send_chats", frozenset()):
             return
+        self._raquel_log("mensagem roteada", chat_id, f" perfil={self._group_mirror_profile}")
         who = f"{data.get('senderName') or '?'} ({data.get('senderId') or '?'})"
         body = str(data.get("body") or "").strip() or f"[{data.get('mediaType') or 'mídia'}]"
         self._group_mirror(f"📥 Recebida — {data.get('chatName') or chat_id}\nDe: {who}\n\n{body}")
