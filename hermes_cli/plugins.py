@@ -626,6 +626,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         if manifests:
             logger.info("Plugin discovery complete: %d found, %d enabled", len(self._plugins),
                         sum(1 for p in self._plugins.values() if p.enabled))
+            _log_raquel_grupos_provenance(self._plugins)
 
     def _gate_manifest(
         self, manifest: PluginManifest, disabled: set[str], enabled: Optional[set[str]],
@@ -788,6 +789,39 @@ sys.modules[PluginContext.__module__].PluginManager = PluginManager
 
 
 # Module-level singleton & convenience functions.
+
+def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None:
+    """Carry (Raquel nos grupos): registra em INFO, na partida, de onde vieram os comandos ``raquel_grupos_*``
+    deste processo: realpath do plugin ``raquel-grupos``, sha da listagem dos arquivos (formato e ``sha do
+    plugin`` do verificador), sha do manifesto ``raquel_grupos_plugin.sha256`` ao lado do plugin e o arquivo de
+    origem de cada handler registrado. O checklist do Leonard compara esta linha com o passo 2. Só hashes e
+    caminhos; nunca falha a descoberta."""
+    lp = next((p for p in plugins.values() if p.enabled and p.manifest.name == "raquel-grupos"), None)
+    if lp is None:
+        return
+    try:
+        import hashlib
+        import inspect
+        from tools.registry import registry
+        root = Path(os.path.realpath(lp.manifest.path or ""))
+        linhas = []
+        for f in sorted(root.rglob("*")):
+            rel = f.relative_to(root)
+            if "__pycache__" in rel.parts or f.is_dir():
+                continue
+            linhas.append(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {rel}" if f.is_file() and not f.is_symlink()
+                          else f"NAO-ARQUIVO  {rel}")
+        sha_plugin = hashlib.sha256(("\n".join(linhas) + "\n").encode()).hexdigest()
+        manifesto = root.parent / "raquel_grupos_plugin.sha256"
+        sha_manifesto = hashlib.sha256(manifesto.read_bytes()).hexdigest() if manifesto.is_file() else "ausente"
+        handlers = sorted(
+            f"{e.name}={os.path.realpath(inspect.getsourcefile(e.handler) or '?')}"
+            for e in registry.get_all_entries() if e.name.startswith("raquel_grupos_") or e.toolset == "raquel_grupos")
+        logger.info("raquel_grupos procedência: realpath=%s sha_plugin=%s sha_manifesto=%s handlers=%s",
+                    root, sha_plugin, sha_manifesto, ",".join(handlers))
+    except Exception as exc:
+        logger.warning("raquel_grupos procedência: não registrada (%s)", type(exc).__name__)
+
 
 # Legacy single-slot "current" manager, kept so tests that monkeypatch ``_plugin_manager`` keep
 # working — ``get_plugin_manager()`` still reads/writes this name.
