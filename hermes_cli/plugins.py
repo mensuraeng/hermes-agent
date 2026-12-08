@@ -802,15 +802,30 @@ def _gravar_raquel_grupos_procedencia(msg: str) -> None:
     o merge é feito sob ``flock`` num arquivo de trava 0600 (lê, junta e troca atomicamente dentro da trava: um
     cron que grava junto com a partida do gateway não apaga a entrada dele); arquivo existente corrompido não é
     sobrescrito (fica para o verificador reprovar); no máximo ``_RAQUEL_GRUPOS_PROCEDENCIA_MAX`` entradas, com as
-    do gateway (``gateway run`` no argv) mantidas primeiro e depois as mais novas; a do próprio processo sempre fica."""
+    do gateway (``gateway run`` no argv) mantidas primeiro e depois as mais novas; a do próprio processo sempre fica.
+
+    Revisão 12: a trava nunca segura a partida. ``LOCK_NB`` com até 10 tentativas de 0,1 s (≤ ~1 s); sem a trava
+    (outro processo parado com ela), uma linha de aviso e o estado não é gravado nesta partida (a procedência segue
+    no agent.log). A trava é aberta sem seguir symlink e posta em 0600 com ``fchmod`` (uma pré-existente 0666 vira
+    0600; se não for do usuário, o ``fchmod`` falha e o estado não é gravado)."""
     import fcntl
     import time
     try:
         st = get_hermes_home() / "state" / "raquel_grupos_procedencia.json"
         st.parent.mkdir(parents=True, exist_ok=True)
-        trava = os.open(st.with_name(".raquel_grupos_procedencia.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        trava = os.open(st.with_name(".raquel_grupos_procedencia.lock"),
+                        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(trava, fcntl.LOCK_EX)
+            os.fchmod(trava, 0o600)
+            for _ in range(10):
+                try:
+                    fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+            else:
+                logger.warning("raquel_grupos procedência: trava ocupada há ~1 s, estado não gravado (segue no agent.log)")
+                return
             try:
                 dados = json.loads(st.read_text())
             except FileNotFoundError:
@@ -841,7 +856,7 @@ def _gravar_raquel_grupos_procedencia(msg: str) -> None:
             gw = any(argv[i:i + 2] == ["gateway", "run"] for i in range(len(argv)))
             dados[eu] = {"pid": os.getpid(), "gravado_em": int(time.time()), "linha": msg, "gateway": gw}
             tmp = st.with_name(f".{st.name}.{eu}")
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as fh:
                 json.dump(dados, fh, ensure_ascii=False)
             os.chmod(tmp, 0o600)
             os.replace(tmp, st)

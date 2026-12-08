@@ -92,26 +92,122 @@ def _estado(tmp_path, monkeypatch):
     return home / "state" / "raquel_grupos_procedencia.json"
 
 
-def test_state_merge_waits_for_lock_and_keeps_gateway_entry(tmp_path, monkeypatch):
-    """Um cron que grava enquanto o gateway está no meio da gravação espera a trava e mantém a entrada dele."""
-    import fcntl
+def _segura_trava(st):
+    """Outro processo pega a trava e fica parado (papel de um cron/CLI preso entre o flock e o close)."""
+    import subprocess
+    import sys
+    p = subprocess.Popen([sys.executable, "-c",
+        "import fcntl,os,sys,time\n"
+        "fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX)\n"
+        "print('ok',flush=True); time.sleep(60)",
+        str(st.with_name(".raquel_grupos_procedencia.lock"))], stdout=subprocess.PIPE, text=True)
+    assert p.stdout.readline().strip() == "ok"
+    return p
+
+
+def test_state_lock_held_does_not_block_and_keeps_state(tmp_path, monkeypatch, caplog):
+    """Revisão 12 (B1): com a trava presa por outro processo, o writer volta em ~1 s com uma linha de aviso e
+    não toca no estado (antes esperava sem limite)."""
     import json
     import threading
     import time
     st = _estado(tmp_path, monkeypatch)
-    trava = os.open(st.with_name(".raquel_grupos_procedencia.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(trava, fcntl.LOCK_EX)  # o "gateway" segura a trava
-    t = threading.Thread(target=plugins_mod._gravar_raquel_grupos_procedencia, args=("linha-cron",))
-    t.start()
-    time.sleep(0.5)
-    assert not st.exists(), "gravou sem esperar a trava"
+    antes = json.dumps({"1": {"pid": 1, "gravado_em": int(time.time()), "linha": "gw", "gateway": True}})
+    st.write_text(antes)
+    p = _segura_trava(st)
+    try:
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+            t0 = time.monotonic()
+            t = threading.Thread(target=plugins_mod._gravar_raquel_grupos_procedencia, args=("linha-cron",), daemon=True)
+            t.start()
+            t.join(3)
+            dt = time.monotonic() - t0
+        assert not t.is_alive(), "o writer ficou preso na trava"
+        assert dt < 1.5
+        assert st.read_text() == antes
+        avisos = [r.getMessage() for r in caplog.records if "trava ocupada" in r.getMessage()]
+        assert len(avisos) == 1
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_discovery_finishes_fast_with_lock_held(tmp_path, monkeypatch, caplog):
+    """Revisão 12 (B1): a partida inteira (descoberta) termina rápido, carrega o plugin e registra a procedência no
+    log mesmo com a trava presa; o estado não é corrompido."""
+    import json
+    import threading
+    import time
+    home = tmp_path / "home"
+    (home / "plugins").mkdir(parents=True)
+    plugin, _ = _plugin(tmp_path / "scripts")
+    (home / "plugins/raquel_grupos").symlink_to(plugin)
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["raquel-grupos"]}}))
+    (tmp_path / "bundled").mkdir()
+    (home / "state").mkdir()
+    st = home / "state" / "raquel_grupos_procedencia.json"
+    antes = json.dumps({"1": {"pid": 1, "gravado_em": int(time.time()), "linha": "gw", "gateway": True}})
+    st.write_text(antes)
+    monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: tmp_path / "bundled")
+    p = _segura_trava(st)
+    try:
+        pm = PluginManager()
+        with caplog.at_level(logging.INFO, logger="hermes_cli.plugins"):
+            t0 = time.monotonic()
+            t = threading.Thread(target=pm.discover_and_load, daemon=True)
+            t.start()
+            t.join(5)
+            dt = time.monotonic() - t0
+        assert not t.is_alive(), "a descoberta ficou presa na trava"
+        assert dt < 3
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("raquel_grupos procedência: pid=" in m for m in msgs)
+        assert sum("trava ocupada" in m for m in msgs) == 1
+        assert st.read_text() == antes
+        assert any(lp.enabled and lp.manifest.name == "raquel-grupos" for lp in pm._plugins.values())
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_state_write_failure_does_not_stop_plugin_load(tmp_path, monkeypatch, caplog):
+    """Revisão 12: uma falha ao gravar o estado (aqui, os.replace) não impede o plugin de carregar."""
+    home = tmp_path / "home"
+    (home / "plugins").mkdir(parents=True)
+    plugin, _ = _plugin(tmp_path / "scripts")
+    (home / "plugins/raquel_grupos").symlink_to(plugin)
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["raquel-grupos"]}}))
+    (tmp_path / "bundled").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: tmp_path / "bundled")
+
+    def falha(*a, **k):
+        raise OSError("disco cheio")
+    monkeypatch.setattr(plugins_mod.os, "replace", falha)
+    pm = PluginManager()
+    with caplog.at_level(logging.INFO, logger="hermes_cli.plugins"):
+        pm.discover_and_load()
+    assert any(lp.enabled and lp.manifest.name == "raquel-grupos" for lp in pm._plugins.values())
+    assert any("estado não gravado (OSError)" in r.getMessage() for r in caplog.records)
+
+
+def test_state_merge_keeps_gateway_entry_and_fixes_lock_mode(tmp_path, monkeypatch):
+    """Um cron que grava depois do gateway mantém a entrada dele; trava pré-existente 0666 vira 0600."""
+    import json
+    import time
+    st = _estado(tmp_path, monkeypatch)
+    trava = st.with_name(".raquel_grupos_procedencia.lock")
+    trava.touch()
+    os.chmod(trava, 0o666)
     st.write_text(json.dumps({"1": {"pid": 1, "gravado_em": int(time.time()), "linha": "gw", "gateway": True}}))
-    os.close(trava)
-    t.join(5)
+    plugins_mod._gravar_raquel_grupos_procedencia("linha-cron")
     dados = json.loads(st.read_text())
-    assert dados["1"]["linha"] == "gw"  # a entrada do gateway (vivo) ficou
+    assert dados["1"]["linha"] == "gw"
     assert dados[str(os.getpid())]["linha"] == "linha-cron" and dados[str(os.getpid())]["gateway"] is False
-    assert oct(st.with_name(".raquel_grupos_procedencia.lock").stat().st_mode & 0o777) == "0o600"
+    assert oct(trava.stat().st_mode & 0o777) == "0o600"
 
 
 def test_state_corrupt_is_not_overwritten(tmp_path, monkeypatch, caplog):
