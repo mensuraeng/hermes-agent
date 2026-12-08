@@ -80,3 +80,68 @@ def test_discovery_writes_provenance_state_0600(tmp_path, monkeypatch, caplog):
     assert set(dados) == {str(os.getpid()), "1"}  # 999999 morto saiu; pid 1 (launchd) vivo ficou
     me = dados[str(os.getpid())]
     assert me["pid"] == os.getpid() and me["linha"] == line and isinstance(me["gravado_em"], int)
+
+
+# Revisão 11: o estado é gravado por todo processo que carrega o plugin (no real, um subprocesso de cron, PID 7802,
+# regravou o arquivo). Merge sob flock, arquivo corrompido não sobrescrito, teto com o gateway primeiro.
+
+def _estado(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "state").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return home / "state" / "raquel_grupos_procedencia.json"
+
+
+def test_state_merge_waits_for_lock_and_keeps_gateway_entry(tmp_path, monkeypatch):
+    """Um cron que grava enquanto o gateway está no meio da gravação espera a trava e mantém a entrada dele."""
+    import fcntl
+    import json
+    import threading
+    import time
+    st = _estado(tmp_path, monkeypatch)
+    trava = os.open(st.with_name(".raquel_grupos_procedencia.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(trava, fcntl.LOCK_EX)  # o "gateway" segura a trava
+    t = threading.Thread(target=plugins_mod._gravar_raquel_grupos_procedencia, args=("linha-cron",))
+    t.start()
+    time.sleep(0.5)
+    assert not st.exists(), "gravou sem esperar a trava"
+    st.write_text(json.dumps({"1": {"pid": 1, "gravado_em": int(time.time()), "linha": "gw", "gateway": True}}))
+    os.close(trava)
+    t.join(5)
+    dados = json.loads(st.read_text())
+    assert dados["1"]["linha"] == "gw"  # a entrada do gateway (vivo) ficou
+    assert dados[str(os.getpid())]["linha"] == "linha-cron" and dados[str(os.getpid())]["gateway"] is False
+    assert oct(st.with_name(".raquel_grupos_procedencia.lock").stat().st_mode & 0o777) == "0o600"
+
+
+def test_state_corrupt_is_not_overwritten(tmp_path, monkeypatch, caplog):
+    st = _estado(tmp_path, monkeypatch)
+    for ruim in ('{"1": {"pid": 1,', "[1, 2]", ""):
+        st.write_text(ruim)
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+            plugins_mod._gravar_raquel_grupos_procedencia("linha")
+        assert st.read_text() == ruim
+    assert "estado existente inválido, não sobrescrito" in caplog.text
+
+
+def test_state_cap_keeps_gateway_then_newest(tmp_path, monkeypatch):
+    import json
+    st = _estado(tmp_path, monkeypatch)
+    monkeypatch.setattr(plugins_mod.os, "kill", lambda pid, sig: None)  # todos "vivos"
+    dados = {str(100000 + i): {"pid": 100000 + i, "gravado_em": 1000 + i, "linha": "x"} for i in range(40)}
+    dados["99"] = {"pid": 99, "gravado_em": 1, "linha": "gw", "gateway": True}  # o mais antigo, mas é o gateway
+    dados["98"] = 5  # entrada que não é objeto sai
+    st.write_text(json.dumps(dados))
+    plugins_mod._gravar_raquel_grupos_procedencia("eu")
+    novo = json.loads(st.read_text())
+    assert len(novo) == plugins_mod._RAQUEL_GRUPOS_PROCEDENCIA_MAX == 32
+    assert "99" in novo and "98" not in novo and novo[str(os.getpid())]["linha"] == "eu"
+    assert {str(100000 + i) for i in range(10, 40)} <= set(novo)  # as 30 mais novas
+
+
+def test_state_gateway_flag_from_argv(tmp_path, monkeypatch):
+    import json
+    st = _estado(tmp_path, monkeypatch)
+    monkeypatch.setattr(plugins_mod.sys, "argv", ["-c", "gateway", "run", "--external-supervisor"])
+    plugins_mod._gravar_raquel_grupos_procedencia("gw")
+    assert json.loads(st.read_text())[str(os.getpid())]["gateway"] is True

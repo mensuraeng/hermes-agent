@@ -790,36 +790,63 @@ sys.modules[PluginContext.__module__].PluginManager = PluginManager
 
 # Module-level singleton & convenience functions.
 
+_RAQUEL_GRUPOS_PROCEDENCIA_MAX = 32
+
+
 def _gravar_raquel_grupos_procedencia(msg: str) -> None:
     """Carry (Raquel nos grupos): grava a linha de procedência em ``<home>/state/raquel_grupos_procedencia.json``
     (0600, não gira com o agent.log), uma entrada por PID vivo; entradas de PIDs mortos saem. O verificador do
-    Leonard só aceita a entrada do PID servido gravada depois do lstart. Nunca falha a descoberta."""
+    Leonard só aceita a entrada do PID servido gravada depois do lstart. Nunca falha a descoberta.
+
+    Revisão 11: todo processo que carrega o plugin grava (gateway, mas também subprocessos de cron e CLI). Por isso
+    o merge é feito sob ``flock`` num arquivo de trava 0600 (lê, junta e troca atomicamente dentro da trava: um
+    cron que grava junto com a partida do gateway não apaga a entrada dele); arquivo existente corrompido não é
+    sobrescrito (fica para o verificador reprovar); no máximo ``_RAQUEL_GRUPOS_PROCEDENCIA_MAX`` entradas, com as
+    do gateway (``gateway run`` no argv) mantidas primeiro e depois as mais novas; a do próprio processo sempre fica."""
+    import fcntl
     import time
     try:
         st = get_hermes_home() / "state" / "raquel_grupos_procedencia.json"
         st.parent.mkdir(parents=True, exist_ok=True)
+        trava = os.open(st.with_name(".raquel_grupos_procedencia.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            dados = json.loads(st.read_text())
-        except Exception:
-            dados = {}
-        dados = dados if isinstance(dados, dict) else {}
-
-        def vivo(k: str) -> bool:
+            fcntl.flock(trava, fcntl.LOCK_EX)
             try:
-                os.kill(int(k), 0)
-            except PermissionError:
+                dados = json.loads(st.read_text())
+            except FileNotFoundError:
+                dados = {}
+            except Exception:
+                dados = None
+            if not isinstance(dados, dict):
+                logger.warning("raquel_grupos procedência: estado existente inválido, não sobrescrito")
+                return
+
+            def vivo(k: str) -> bool:
+                try:
+                    os.kill(int(k), 0)
+                except PermissionError:
+                    return True
+                except (OSError, ValueError):
+                    return False
                 return True
-            except (OSError, ValueError):
-                return False
-            return True
-        dados = {k: v for k, v in dados.items() if vivo(k)}
-        dados[str(os.getpid())] = {"pid": os.getpid(), "gravado_em": int(time.time()), "linha": msg}
-        # ponytail: sem trava entre processos; duas partidas simultâneas podem perder uma entrada (o log fica de 2ª fonte)
-        tmp = st.with_name(f".{st.name}.{os.getpid()}")
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
-            json.dump(dados, fh, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, st)
+            eu = str(os.getpid())
+            dados = {k: v for k, v in dados.items() if k != eu and isinstance(v, dict) and vivo(k)}
+
+            def ordem(k: str) -> tuple:
+                g = dados[k].get("gravado_em")
+                return (dados[k].get("gateway") is True, g if type(g) is int else 0)
+            manter = sorted(dados, key=ordem, reverse=True)[: _RAQUEL_GRUPOS_PROCEDENCIA_MAX - 1]
+            dados = {k: dados[k] for k in manter}
+            argv = sys.argv[1:]
+            gw = any(argv[i:i + 2] == ["gateway", "run"] for i in range(len(argv)))
+            dados[eu] = {"pid": os.getpid(), "gravado_em": int(time.time()), "linha": msg, "gateway": gw}
+            tmp = st.with_name(f".{st.name}.{eu}")
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+                json.dump(dados, fh, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, st)
+        finally:
+            os.close(trava)  # solta o flock
     except Exception as exc:
         logger.warning("raquel_grupos procedência: estado não gravado (%s)", type(exc).__name__)
 
