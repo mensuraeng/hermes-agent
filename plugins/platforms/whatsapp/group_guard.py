@@ -97,6 +97,9 @@ def sensitive(text: str) -> bool:
     return not words or not set(words) <= _SAFE
 
 
+IDLE_END_DEFAULT = 900.0  # Alê, 08/12: conversa encerra após 15 min sem mensagem nova (era 30)
+
+
 class GroupRhythm:
     """Per-group reply rhythm (Alê, 07/12): a conversation's first reply waits a random 3-5 min;
     while active, what arrived is answered on the next 1-min tick (one batched reply); after
@@ -106,7 +109,7 @@ class GroupRhythm:
     With *path*, the state is one JSON file shared by every process (gateway and
     ``whatsapp_group_send.py``) under an exclusive ``flock``, on wall-clock time."""
 
-    def __init__(self, idle_end: float = 1800.0, first: tuple[float, float] = (180.0, 300.0), tick: float = 60.0,
+    def __init__(self, idle_end: float = IDLE_END_DEFAULT, first: tuple[float, float] = (180.0, 300.0), tick: float = 60.0,
                  clock: Optional[Callable[[], float]] = None, rng: Callable[[float, float], float] = random.uniform,
                  path: Optional[Path] = None):
         self.path = Path(path) if path else None

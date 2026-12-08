@@ -270,7 +270,7 @@ def test_readonly_audit_still_runs_before_every_filter():
     assert "readonly-messages.jsonl" in src
 
 
-# ── rhythm (Alê 07/12): 3-5 min first reply, 1-min batching, end after 30 min idle ─────────────
+# ── rhythm (Alê 07/12): 3-5 min first reply, 1-min batching, end after 15 min idle ─────────────
 
 
 class _Clock:
@@ -281,7 +281,7 @@ class _Clock:
         return self.t
 
 
-def _rhythm(first=240.0, idle_end=1800.0):
+def _rhythm(first=240.0, idle_end=900.0):
     from plugins.platforms.whatsapp.group_guard import GroupRhythm
     clock, drawn = _Clock(), []
 
@@ -310,11 +310,11 @@ def test_rhythm_active_conversation_answers_on_next_minute_tick():
 
 
 def test_rhythm_conversation_ends_after_idle_and_next_waits_again():
-    r, clock, drawn = _rhythm(first=180.0, idle_end=1800.0)
+    r, clock, drawn = _rhythm(first=180.0)
     r.on_message(GESTAO); clock.t += 180; r.touch(GESTAO)
-    clock.t += 1799; r.on_message(GESTAO)
+    clock.t += 899; r.on_message(GESTAO)
     assert len(drawn) == 1  # still the same conversation
-    clock.t += 1800; r.on_message(GESTAO)
+    clock.t += 900; r.on_message(GESTAO)
     assert len(drawn) == 2 and r.delay(GESTAO) == 180.0  # new conversation, new 3-5 min wait
 
 
@@ -581,3 +581,18 @@ async def test_r3_c_same_adapter_concurrent_sends_take_distinct_ticks(env, monke
     await _drain()
     assert all(r.success for r in out) and len(calls) == 2
     assert sorted(waits[:2]) == [240.0, 300.0]  # one batch per group per minute, same instance included
+
+
+def test_r14_conversation_ends_after_15_min_without_message(env, monkeypatch):
+    """Alê, 08/12: fim da conversa aos 15 min sem mensagem nova (era 30), default e adapter sem env."""
+    from plugins.platforms.whatsapp.group_guard import GroupRhythm
+    monkeypatch.delenv("WHATSAPP_GROUP_IDLE_END_SECONDS", raising=False)
+    clock = _Clock()
+    r = GroupRhythm(clock=clock, rng=lambda a, b: 180.0)  # default, sem idle_end explícito
+    r.on_message(GESTAO)
+    clock.t += 14 * 60
+    assert r.active(GESTAO), "14 min sem mensagem: ainda aberta"
+    clock.t += 60
+    assert not r.active(GESTAO), "15 min sem mensagem: encerrada"
+    adapter, _, _ = _adapter(monkeypatch)
+    assert adapter._group_rhythm.idle_end == 15 * 60

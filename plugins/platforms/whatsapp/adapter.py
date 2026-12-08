@@ -700,7 +700,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         self._group_pending_confirm: dict[str, str] = {}
         self._group_acked: set[str] = set()  # acked sends still watched for a later error until the deadline
         # Shared with whatsapp_group_send.py (same file, flock): one rhythm per group, whoever sends.
-        self._group_rhythm = group_guard.GroupRhythm(idle_end=float(_wenv("WHATSAPP_GROUP_IDLE_END_SECONDS") or 1800),
+        self._group_rhythm = group_guard.GroupRhythm(idle_end=float(_wenv("WHATSAPP_GROUP_IDLE_END_SECONDS") or group_guard.IDLE_END_DEFAULT),
                                                      path=Path(self._profile_home) / "whatsapp-group-rhythm.json")
 
     def _bridge_url(self, path: str) -> str:
