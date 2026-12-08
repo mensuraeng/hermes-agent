@@ -1,18 +1,24 @@
 """Group send lock + Telegram mirror for the WhatsApp groups a secondary profile follows (Raquel, MENSURA).
 
 Inert unless ``WHATSAPP_GROUP_SEND_CHATS`` names group JIDs (read once at adapter init, in the owning
-profile's scope). Once active, every send to an ``@g.us`` chat is refused while the lock is ON (the
-default: fail closed). The lock turns OFF only while ``<profile home>/whatsapp-group-send.unlocked``
-exists, and then only the listed groups may receive. DMs are never touched.
+profile's scope). Once active, every send to a group-like destination (any ``@g.us`` case, or the id of a
+listed group under another suffix such as ``@lid``) is refused while the lock is ON (the default: fail
+closed). The lock turns OFF only while ``<profile home>/whatsapp-group-send.unlocked`` exists, and then
+only the listed groups, spelled exactly, may receive. Outside the Raquel turn DMs are not touched; inside
+it (``contained=True``) every destination outside the list is refused, DMs included.
 """
 
 from __future__ import annotations
 
+import fcntl
+import json
 import math
+import os
 import random
 import re
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -21,7 +27,7 @@ LOCK_ERROR = "whatsapp_group_send_lock"  # marker in SendResult.error: a refused
 
 
 def parse_chats(raw: str) -> frozenset[str]:
-    return frozenset(c.strip() for c in str(raw or "").split(",") if c.strip().endswith("@g.us"))
+    return frozenset(c.strip().lower() for c in str(raw or "").split(",") if c.strip().lower().endswith("@g.us"))
 
 
 def parse_target(raw: str) -> Optional[tuple[str, Optional[str]]]:
@@ -37,18 +43,30 @@ def lock_on(home: Path) -> bool:
     return not (Path(home) / UNLOCK_SENTINEL).exists()
 
 
-def block_reason(home: Path, chats: frozenset[str], jid: str) -> Optional[str]:
-    """Why a send to *jid* is refused, or None when allowed."""
-    if not chats or not str(jid or "").endswith("@g.us"):
+def gated(chats: frozenset[str], jid: str, contained: bool = False) -> bool:
+    """Whether the group guard applies to *jid*: always inside the Raquel turn, else group-like ids only."""
+    j = str(jid or "").strip().lower()
+    return bool(chats) and (contained or j.endswith("@g.us") or j.partition("@")[0] in {c.partition("@")[0] for c in chats})
+
+
+def block_reason(home: Path, chats: frozenset[str], jid: str, contained: bool = False) -> Optional[str]:
+    """Why a send to *jid* is refused, or None when allowed. Called again right before every POST."""
+    if not gated(chats, jid, contained):
         return None
     if lock_on(home):
         return "trava ligada"
-    if jid not in chats:
-        return "grupo fora da lista liberada"
+    if str(jid or "").strip() not in chats:  # exact canonical spelling only (no @G.US, no @lid twin)
+        return "destino fora da lista liberada"
     return None
 
 
-_SENSITIVE = re.compile(r"r\$|\b(preco|proposta|orcamento|desconto|prazo|compromisso|comprometo|comprometemos)", re.IGNORECASE)
+# Fail toward holding: any digit (price, quantity, date, deadline) or a money/deadline/commitment word
+# keeps the reply for Alê's OK. Over-holding costs a delay; under-holding costs a promise in a client group.
+_SENSITIVE = re.compile(
+    r"\d|r\$|\b(preco|proposta|orcamento|desconto|valor|custa|custo|reais|mil|pagamento|parcela|boleto|multa"
+    r"|prazo|amanha|hoje|semana que vem|proxima semana|mes que vem|segunda|terca|quarta|quinta|sexta|sabado"
+    r"|domingo|ate dia|fica pronto|compromisso|comprometo|comprometemos|garant\w*|promet\w*|entreg\w*"
+    r"|conclu\w*|finaliz\w*|assum\w*|vamos (fazer|resolver|mandar|enviar|terminar))\b", re.IGNORECASE)
 
 
 def sensitive(text: str) -> bool:
@@ -61,14 +79,37 @@ class GroupRhythm:
     """Per-group reply rhythm (Alê, 07/12): a conversation's first reply waits a random 3-5 min;
     while active, what arrived is answered on the next 1-min tick (one batched reply); after
     ``idle_end`` seconds without activity the conversation ends and the next one waits again.
-    Proactive sends follow the same rule via :meth:`send_wait`. Clock and rng are injectable."""
+    Proactive sends follow the same rule via :meth:`send_wait`. Clock and rng are injectable.
+
+    With *path*, the state is one JSON file shared by every process (gateway and
+    ``whatsapp_group_send.py``) under an exclusive ``flock``, on wall-clock time."""
 
     def __init__(self, idle_end: float = 1800.0, first: tuple[float, float] = (180.0, 300.0), tick: float = 60.0,
-                 clock: Callable[[], float] = time.monotonic, rng: Callable[[float, float], float] = random.uniform):
-        self.idle_end, self.first, self.tick, self.clock, self.rng = idle_end, first, tick, clock, rng
+                 clock: Optional[Callable[[], float]] = None, rng: Callable[[float, float], float] = random.uniform,
+                 path: Optional[Path] = None):
+        self.path = Path(path) if path else None
+        self.clock = clock or (time.time if self.path else time.monotonic)
+        self.idle_end, self.first, self.tick, self.rng = idle_end, first, tick, rng
         self._state: dict[str, list[float]] = {}  # chat -> [anchor (first reply due), last activity]
 
-    def active(self, chat: str) -> bool:
+    @contextmanager
+    def _synced(self):
+        if not self.path:
+            yield
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                self._state = {k: [float(x) for x in v] for k, v in json.loads(f.read() or "{}").items()}
+            except (ValueError, TypeError, AttributeError):
+                self._state = {}  # a torn file restarts the rhythm (waits more, never less)
+            yield
+            f.seek(0)
+            f.truncate()
+            json.dump(self._state, f)
+
+    def _active(self, chat: str) -> bool:
         st = self._state.get(chat)
         return bool(st) and self.clock() - st[1] < self.idle_end
 
@@ -76,24 +117,36 @@ class GroupRhythm:
         now = self.clock()
         self._state[chat] = [now + self.rng(*self.first), now]
 
-    def on_message(self, chat: str) -> None:
-        if self.active(chat):
-            self._state[chat][1] = self.clock()
-        else:
-            self._start(chat)
-
-    def delay(self, chat: str) -> float:
-        """Seconds until the batch for *chat* may flush (the anchor, then each 1-min tick)."""
+    def _delay(self, chat: str) -> float:
         anchor, now = self._state[chat][0], self.clock()
         due = anchor if now <= anchor else anchor + math.ceil((now - anchor) / self.tick) * self.tick
         return max(0.0, due - now)
 
-    def send_wait(self, chat: str) -> float:
-        """Seconds a send to *chat* must wait (a proactive send opens a conversation)."""
-        if not self.active(chat):
-            self._start(chat)
-        return max(0.0, self._state[chat][0] - self.clock())
+    def active(self, chat: str) -> bool:
+        with self._synced():
+            return self._active(chat)
+
+    def on_message(self, chat: str) -> None:
+        with self._synced():
+            if self._active(chat):
+                self._state[chat][1] = self.clock()
+            else:
+                self._start(chat)
+
+    def delay(self, chat: str) -> float:
+        """Seconds until the batch for *chat* may flush (the anchor, then each 1-min tick)."""
+        with self._synced():
+            return self._delay(chat)
+
+    def send_wait(self, chat: str, tick: bool = False) -> float:
+        """Seconds a send to *chat* must wait (a proactive send opens a conversation). ``tick=True``
+        (out-of-band sender) also aligns an active conversation to its next 1-min check."""
+        with self._synced():
+            if not self._active(chat):
+                self._start(chat)
+            return self._delay(chat) if tick else max(0.0, self._state[chat][0] - self.clock())
 
     def touch(self, chat: str) -> None:
-        if chat in self._state:
-            self._state[chat][1] = self.clock()
+        with self._synced():
+            if chat in self._state:
+                self._state[chat][1] = self.clock()

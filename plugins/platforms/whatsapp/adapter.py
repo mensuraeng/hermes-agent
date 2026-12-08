@@ -698,7 +698,10 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         self._group_mirror_profile = str(_wenv("WHATSAPP_GROUP_MIRROR_PROFILE") or "").strip() or None
         self._group_confirm_timeout = 300.0  # seconds for the bridge's delivery_status of a group send
         self._group_pending_confirm: dict[str, str] = {}
-        self._group_rhythm = group_guard.GroupRhythm(idle_end=float(_wenv("WHATSAPP_GROUP_IDLE_END_SECONDS") or 1800))
+        self._group_acked: set[str] = set()  # acked sends still watched for a later error until the deadline
+        # Shared with whatsapp_group_send.py (same file, flock): one rhythm per group, whoever sends.
+        self._group_rhythm = group_guard.GroupRhythm(idle_end=float(_wenv("WHATSAPP_GROUP_IDLE_END_SECONDS") or 1800),
+                                                     path=Path(self._profile_home) / "whatsapp-group-rhythm.json")
 
     def _bridge_url(self, path: str) -> str:
         return f"http://127.0.0.1:{self._bridge_port}/{path}"
@@ -1205,7 +1208,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         chats = getattr(self, "_group_send_chats", frozenset())
         if not chats:  # inert without config (also object.__new__ fixtures without _profile_home)
             return None
-        reason = group_guard.block_reason(self._profile_home, chats, chat_id)
+        reason = group_guard.block_reason(self._profile_home, chats, chat_id, self._group_contained())
         label = "trava"
         if reason is None and chat_id in chats and group_guard.sensitive(text):
             reason = label = "conteúdo sensível: aguarda OK do Alê"
@@ -1215,6 +1218,13 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if chat_id in chats:
             self._group_mirror(f"⛔ Resposta retida ({label}) — grupo {chat_id}\n\n{text}")
         return SendResult(success=False, error=f"{group_guard.LOCK_ERROR}: {reason}", error_kind="forbidden")
+
+    def _group_contained(self) -> bool:
+        """True inside the mirror profile's turn (Raquel): the home bound for the turn is its profile dir."""
+        from hermes_constants import get_hermes_home
+        prof = getattr(self, "_group_mirror_profile", None)
+        home = get_hermes_home()
+        return bool(prof) and home.name == prof and home.parent.name == "profiles"
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         from .group_guard import LOCK_ERROR
@@ -1269,7 +1279,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def _group_confirm_deadline(self, mid: str) -> None:
         await asyncio.sleep(self._group_confirm_timeout)
         chat_id = self._group_pending_confirm.pop(mid, None)
-        if chat_id:
+        acked = mid in self._group_acked
+        self._group_acked.discard(mid)
+        if chat_id and not acked:
             self._group_mirror(f"⚠️ Conferência falhou: messageId {mid} (grupo {chat_id}) sem confirmação de entrega "
                                f"do bridge em {int(self._group_confirm_timeout)}s.")
 
@@ -1278,9 +1290,12 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         mid = str(data.get("messageId") or "")
         if not pending or mid not in pending:
             return
+        if data.get("status") != "error":  # keep watching until the deadline: an error may follow the ack
+            self._group_acked.add(mid)
+            return
         chat_id = pending.pop(mid)
-        if data.get("status") == "error":
-            self._group_mirror(f"⚠️ Conferência falhou: o WhatsApp devolveu erro para messageId {mid} (grupo {chat_id}).")
+        self._group_acked.discard(mid)
+        self._group_mirror(f"⚠️ Conferência falhou: o WhatsApp devolveu erro para messageId {mid} (grupo {chat_id}).")
 
     def _group_mirror_inbound(self, data: dict[str, Any]) -> None:
         chat_id = str(data.get("chatId") or "")
@@ -1297,7 +1312,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     def _text_batch_delay_for(self, pending) -> float:
         chat = getattr(getattr(pending, "source", None), "chat_id", None)
-        if chat in getattr(self, "_group_send_chats", ()) and chat in self._group_rhythm._state:
+        if chat in getattr(self, "_group_send_chats", ()) and self._group_rhythm.active(chat):
             return self._group_rhythm.delay(chat)
         return super()._text_batch_delay_for(pending)
 
@@ -1309,6 +1324,10 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             return refused
         if chat_id in getattr(self, "_group_send_chats", frozenset()):
             await asyncio.sleep(self._group_rhythm.send_wait(chat_id))  # proactive send opens a conversation
+            # The lock may have been re-armed (or the content gate changed) during the wait: check again
+            # immediately before the POST, with nothing awaited in between.
+            if refused := self._group_send_refusal(chat_id, text):
+                return refused
             self._group_rhythm.touch(chat_id)
         try:
             async with self._bridge_req("post", path, timeout, json=payload) as resp:
@@ -1704,7 +1723,14 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         from .bridge_ownership import standalone_bridge_port
         normalized_chat_id = to_whatsapp_jid(chat_id)  # the group lock refuses before any bridge/token work
         from . import group_guard
-        reason = group_guard.block_reason(get_hermes_home(), group_guard.parse_chats(_wenv("WHATSAPP_GROUP_SEND_CHATS")), normalized_chat_id)
+        chats = group_guard.parse_chats(_wenv("WHATSAPP_GROUP_SEND_CHATS"))
+        # Group sends never take this path (no content gate, rhythm, readback or mirror here): only the gateway
+        # adapter or whatsapp_group_send.py may post to a group. Refused even unlocked, before any bridge work.
+        if group_guard.gated(chats, normalized_chat_id):
+            reason = (group_guard.block_reason(get_hermes_home(), chats, normalized_chat_id)
+                      or "envio a grupo só pelo gateway ou whatsapp_group_send.py")
+        else:
+            reason = None
         if reason:
             logger.warning("WhatsApp group send refused (%s): chat=%s", reason, normalized_chat_id)
             return send_error(f"{group_guard.LOCK_ERROR}: {reason}; nothing was sent.")

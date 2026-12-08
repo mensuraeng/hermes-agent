@@ -205,7 +205,7 @@ async def test_error_status_and_empty_message_id_warn(env, monkeypatch):
     await adapter.send(GESTAO, "ok")
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
     adapter._bridge_req = lambda *a, **k: _Resp({})  # bridge returns no messageId
-    await adapter.send(GALPAO, "ok2")
+    await adapter.send(GALPAO, "ok de novo")  # digits are held as sensitive now (F3)
     await _drain()
     warns = [c for _, c, _ in tg.sent if "Conferência falhou" in c]
     assert any("erro" in c for c in warns) and any("não devolveu messageId" in c for c in warns)
@@ -385,3 +385,101 @@ async def test_sensitive_reply_is_held_even_unlocked(env, monkeypatch):
     await _drain()
     assert [j["chatId"] for _, _, j in calls] == [DM]
     assert any("retida (conteúdo sensível" in c for _, c, _ in tg.sent)
+
+
+# ── revisão independente 1 (F1-F4, F8, F9): every gate at every entry point ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_f1_relock_during_rhythm_wait_sends_nothing(env, monkeypatch):
+    import plugins.platforms.whatsapp.adapter as mod
+    from plugins.platforms.whatsapp.group_guard import UNLOCK_SENTINEL
+    _unlock(env)
+    adapter, calls, tg = _adapter(monkeypatch)
+    adapter._group_rhythm, _, _ = _rhythm(first=210.0)
+    real_sleep = asyncio.sleep
+
+    async def relock_while_waiting(s):
+        (env / UNLOCK_SENTINEL).unlink(missing_ok=True)  # Leonard re-arms the lock mid-wait
+        await real_sleep(0)
+    monkeypatch.setattr(mod.asyncio, "sleep", relock_while_waiting)
+    r = await adapter.send(GESTAO, "Bom dia")
+    monkeypatch.setattr(mod.asyncio, "sleep", real_sleep)
+    await _drain()
+    assert not r.success and "trava ligada" in r.error and calls == []
+    assert any("retida (trava)" in c for _, c, _ in tg.sent)
+
+
+@pytest.mark.asyncio
+async def test_f2_standalone_never_posts_to_a_group_even_unlocked(env, monkeypatch):
+    import aiohttp
+
+    from plugins.platforms.whatsapp import adapter as mod
+    _unlock(env)
+
+    def _boom(*a, **k):
+        raise AssertionError("standalone must not open a session for a group")
+    monkeypatch.setattr(aiohttp, "ClientSession", _boom)
+    session = env / "platforms" / "whatsapp" / "session"
+    session.mkdir(parents=True)
+    mod._load_or_create_bridge_token(session)  # a live bridge: only the group gate can stop the POST
+    for chat in (GALPAO, GESTAO.upper(), GESTAO.replace("@g.us", "@lid")):
+        out = await mod._standalone_send(PlatformConfig(enabled=True, extra={}), chat,
+                                         "A proposta tem preço R$ 100 e prazo amanhã")
+        assert "whatsapp_group_send_lock" in str(out) and "nothing was sent" in str(out), chat
+
+
+def test_f3_reviewer_phrases_are_held():
+    from plugins.platforms.whatsapp.group_guard import sensitive
+    for t in ("Custa 10 mil reais", "Entregamos amanhã", "Garantimos conclusão em 10 dias",
+              "fica pronto até dia 15", "o valor é cinquenta", "prometo resolver"):
+        assert sensitive(t), t
+
+
+def test_f4_rhythm_is_shared_across_processes_through_the_file(tmp_path):
+    from plugins.platforms.whatsapp.group_guard import GroupRhythm
+    clock, path = _Clock(), tmp_path / "whatsapp-group-rhythm.json"
+    gateway = GroupRhythm(clock=clock, rng=lambda a, b: 240.0, path=path)
+    sender = GroupRhythm(clock=clock, rng=lambda a, b: 999.0, path=path)  # another process
+    gateway.on_message(GESTAO)  # a new conversation: first reply due in 240 s
+    clock.t += 1
+    assert sender.send_wait(GESTAO, tick=True) == 239.0  # never 0 for a message that just arrived
+    clock.t += 250
+    assert sender.send_wait(GESTAO, tick=True) == 49.0  # active: next 1-min tick
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.asyncio
+async def test_f8_group_twins_and_raquel_turn_destinations_are_refused(env, monkeypatch):
+    import hermes_scope
+    _unlock(env)
+    adapter, calls, _ = _adapter(monkeypatch)
+    for chat in (GESTAO.replace("@g.us", "@lid"), GESTAO.upper(), OTHER_GROUP):
+        r = await adapter.send(chat, "Bom dia")
+        assert not r.success and "whatsapp_group_send_lock" in r.error, chat
+    raquel = env / "profiles" / "raquel"
+    raquel.mkdir(parents=True)
+    tok = hermes_scope.push_state(home=str(raquel))
+    try:  # inside Raquel's turn nothing leaves for a DM, a LID or another group
+        for chat in (DM, "5511999990000@lid", OTHER_GROUP):
+            r = await adapter.send(chat, "Bom dia")
+            assert not r.success and "fora da lista" in r.error, chat
+        assert (await adapter.send(GESTAO, "Bom dia")).success  # the listed groups still work
+    finally:
+        hermes_scope.pop_state(tok)
+    assert [j["chatId"] for _, _, j in calls] == [GESTAO]
+
+
+@pytest.mark.asyncio
+async def test_f9_error_after_server_ack_still_warns(env, monkeypatch):
+    _unlock(env)
+    adapter, _, tg = _adapter(monkeypatch)
+    adapter._group_confirm_timeout = 0.05
+    await adapter.send(GESTAO, "ok")
+    adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "server_ack"})
+    adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
+    await asyncio.sleep(0.1)
+    await _drain()
+    warns = [c for _, c, _ in tg.sent if "Conferência falhou" in c]
+    assert len(warns) == 1 and "erro" in warns[0]  # the error, and no deadline warning after it
+    assert adapter._group_pending_confirm == {} and adapter._group_acked == set()
