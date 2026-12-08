@@ -121,9 +121,9 @@ async def test_lock_never_touches_dms(env, monkeypatch):
 async def test_unlocked_sends_only_to_the_two_groups(env, monkeypatch):
     _unlock(env)
     adapter, calls, tg = _adapter(monkeypatch)
-    assert (await adapter.send(GESTAO, "a")).success
-    assert (await adapter.send(GALPAO, "b")).success
-    r = await adapter.send(OTHER_GROUP, "c")
+    assert (await adapter.send(GESTAO, "Bom dia")).success
+    assert (await adapter.send(GALPAO, "Boa tarde")).success
+    r = await adapter.send(OTHER_GROUP, "Bom dia")
     assert not r.success and "fora da lista" in r.error
     await _drain()
     assert [j["chatId"] for _, _, j in calls] == [GESTAO, GALPAO]
@@ -181,7 +181,7 @@ async def test_delivery_status_confirms_the_send(env, monkeypatch):
     _unlock(env)
     adapter, _, tg = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
-    await adapter.send(GESTAO, "ok")
+    await adapter.send(GESTAO, "Bom dia")
     adapter._group_confirm_delivery({"event": "delivery_status", "messageId": "3EB0MID", "status": "server_ack"})
     await asyncio.sleep(0.1)
     assert not any("Conferência falhou" in c for _, c, _ in tg.sent)
@@ -192,7 +192,7 @@ async def test_missing_confirmation_warns_in_topic(env, monkeypatch):
     _unlock(env)
     adapter, _, tg = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
-    await adapter.send(GESTAO, "ok")
+    await adapter.send(GESTAO, "Bom dia")
     await asyncio.sleep(0.1)
     await _drain()
     assert any("Conferência falhou" in c and "3EB0MID" in c for _, c, _ in tg.sent)
@@ -202,10 +202,10 @@ async def test_missing_confirmation_warns_in_topic(env, monkeypatch):
 async def test_error_status_and_empty_message_id_warn(env, monkeypatch):
     _unlock(env)
     adapter, _calls, tg = _adapter(monkeypatch)
-    await adapter.send(GESTAO, "ok")
+    await adapter.send(GESTAO, "Bom dia")
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
     adapter._bridge_req = lambda *a, **k: _Resp({})  # bridge returns no messageId
-    await adapter.send(GALPAO, "ok de novo")  # digits are held as sensitive now (F3)
+    await adapter.send(GALPAO, "Boa tarde, equipe")
     await _drain()
     warns = [c for _, c, _ in tg.sent if "Conferência falhou" in c]
     assert any("erro" in c for c in warns) and any("não devolveu messageId" in c for c in warns)
@@ -215,7 +215,7 @@ async def test_error_status_and_empty_message_id_warn(env, monkeypatch):
 async def test_mirror_failure_never_breaks_whatsapp(env, monkeypatch):
     _unlock(env)
     adapter, _, _ = _adapter(monkeypatch, tg=_Telegram(ok=False))
-    assert (await adapter.send(GESTAO, "ok")).success
+    assert (await adapter.send(GESTAO, "Bom dia")).success
     monkeypatch.setattr(adapter, "_group_mirror_adapter", lambda: None)
     assert await adapter._group_mirror_send("x") is False
 
@@ -369,9 +369,9 @@ async def test_proactive_group_send_waits_the_rhythm(env, monkeypatch):
 def test_sensitive_content_detection():
     from plugins.platforms.whatsapp.group_guard import sensitive
     for t in ("O preço fica R$ 10 mil", "PROPOSTA segue", "orçamento revisado", "o prazo é sexta",
-              "me comprometo a entregar", "damos desconto"):
+              "me comprometo a entregar", "damos desconto", "Relatório anexado na pasta", "ok"):
         assert sensitive(t), t
-    for t in ("Bom dia, equipe", "Relatório anexado na pasta", "", None):
+    for t in ("Bom dia, equipe", "Recebido, obrigada.", "", None):
         assert not sensitive(t), t
 
 
@@ -459,7 +459,10 @@ async def test_f8_group_twins_and_raquel_turn_destinations_are_refused(env, monk
         assert not r.success and "whatsapp_group_send_lock" in r.error, chat
     raquel = env / "profiles" / "raquel"
     raquel.mkdir(parents=True)
-    tok = hermes_scope.push_state(home=str(raquel))
+    (raquel / ".env").write_text("WHATSAPP_ENABLED=true\n")  # like production: the group keys live only in the root .env
+    from agent import secret_scope
+    mtok = secret_scope.set_multiplex_context(True)  # multiplexed: a scoped miss never falls back to os.environ
+    tok = hermes_scope.push_state(home=str(raquel), secrets=hermes_scope.BoundSecrets({}, str(raquel)))
     try:  # inside Raquel's turn nothing leaves for a DM, a LID or another group
         for chat in (DM, "5511999990000@lid", OTHER_GROUP):
             r = await adapter.send(chat, "Bom dia")
@@ -467,6 +470,7 @@ async def test_f8_group_twins_and_raquel_turn_destinations_are_refused(env, monk
         assert (await adapter.send(GESTAO, "Bom dia")).success  # the listed groups still work
     finally:
         hermes_scope.pop_state(tok)
+        secret_scope.reset_multiplex_context(mtok)
     assert [j["chatId"] for _, _, j in calls] == [GESTAO]
 
 
@@ -475,7 +479,7 @@ async def test_f9_error_after_server_ack_still_warns(env, monkeypatch):
     _unlock(env)
     adapter, _, tg = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
-    await adapter.send(GESTAO, "ok")
+    await adapter.send(GESTAO, "Bom dia")
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "server_ack"})
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
     await asyncio.sleep(0.1)
@@ -483,3 +487,57 @@ async def test_f9_error_after_server_ack_still_warns(env, monkeypatch):
     warns = [c for _, c, _ in tg.sent if "Conferência falhou" in c]
     assert len(warns) == 1 and "erro" in warns[0]  # the error, and no deadline warning after it
     assert adapter._group_pending_confirm == {} and adapter._group_acked == set()
+
+
+# ── revisão independente 2 (F3, F4, F8): the reviewer's adversarial cases ──────────────────
+
+
+@pytest.mark.asyncio
+async def test_r2_f3_paraphrases_need_ale_ok_and_only_courtesy_passes(env, monkeypatch):
+    from plugins.platforms.whatsapp.group_guard import sensitive
+    for t in ("O serviço sai por quinhentos", "Estará pronto dentro de dois dias",
+              "Pode contar conosco, faremos tudo", "Registro feito"):
+        assert sensitive(t), t
+    for t in ("Bom dia, pessoal!", "Boa tarde, equipe", "Anotado, obrigada"):
+        assert not sensitive(t), t
+    _unlock(env)
+    adapter, calls, _ = _adapter(monkeypatch)
+    r = await adapter.send(GESTAO, "O serviço sai por quinhentos")
+    await _drain()
+    assert not r.success and "sensível" in r.error and calls == []
+
+
+def test_r2_f4_two_senders_reserve_distinct_ticks(tmp_path):
+    from plugins.platforms.whatsapp.group_guard import GroupRhythm
+    clock, path = _Clock(), tmp_path / "whatsapp-group-rhythm.json"
+    a = GroupRhythm(clock=clock, rng=lambda x, y: 240.0, path=path)
+    b = GroupRhythm(clock=clock, rng=lambda x, y: 240.0, path=path)  # gateway + sender, same group
+    a.on_message(GESTAO)
+    w1, w2 = a.send_wait(GESTAO, tick=True), b.send_wait(GESTAO, tick=True)
+    assert w1 == 240.0 and w2 >= w1 + 60  # the second waits for the next tick, never the same one
+
+
+@pytest.mark.asyncio
+async def test_r2_f8_standalone_dm_is_refused_inside_raquel_turn(env, monkeypatch):
+    import aiohttp
+    import hermes_scope
+
+    from plugins.platforms.whatsapp import adapter as mod
+
+    def _boom(*a, **k):
+        raise AssertionError("standalone must not open a session for a DM inside Raquel's turn")
+    monkeypatch.setattr(aiohttp, "ClientSession", _boom)
+    monkeypatch.setattr(mod, "_read_bridge_token", lambda *a: "MOCK")  # a live bridge: only the gate can stop it
+    raquel = env / "profiles" / "raquel"
+    raquel.mkdir(parents=True)
+    (raquel / ".env").write_text("WHATSAPP_ENABLED=true\n")  # like production: the group keys live only in the root .env
+    from agent import secret_scope
+    mtok = secret_scope.set_multiplex_context(True)  # multiplexed: a scoped miss never falls back to os.environ
+    tok = hermes_scope.push_state(home=str(raquel), secrets=hermes_scope.BoundSecrets({}, str(raquel)))
+    try:
+        for chat in (DM, "5511999990000@lid"):
+            out = await mod._standalone_send(PlatformConfig(enabled=True, extra={}), chat, "Bom dia")
+            assert "whatsapp_group_send_lock" in str(out) and "nothing was sent" in str(out), chat
+    finally:
+        hermes_scope.pop_state(tok)
+        secret_scope.reset_multiplex_context(mtok)

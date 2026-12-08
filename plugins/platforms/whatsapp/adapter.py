@@ -1222,9 +1222,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     def _group_contained(self) -> bool:
         """True inside the mirror profile's turn (Raquel): the home bound for the turn is its profile dir."""
         from hermes_constants import get_hermes_home
-        prof = getattr(self, "_group_mirror_profile", None)
-        home = get_hermes_home()
-        return bool(prof) and home.name == prof and home.parent.name == "profiles"
+
+        from . import group_guard
+        return group_guard.contained(get_hermes_home(), getattr(self, "_group_mirror_profile", None))
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         from .group_guard import LOCK_ERROR
@@ -1723,11 +1723,17 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
         from .bridge_ownership import standalone_bridge_port
         normalized_chat_id = to_whatsapp_jid(chat_id)  # the group lock refuses before any bridge/token work
         from . import group_guard
-        chats = group_guard.parse_chats(_wenv("WHATSAPP_GROUP_SEND_CHATS"))
+        # The group policy is the gateway's (root .env, loaded into os.environ): a routed profile's scope
+        # (Raquel's .env has no WHATSAPP_GROUP_* keys) must not blank it and turn the gate off.
+        def _policy(name):
+            return _wenv(name) or os.environ.get(name, "")
+        chats = group_guard.parse_chats(_policy("WHATSAPP_GROUP_SEND_CHATS"))
         # Group sends never take this path (no content gate, rhythm, readback or mirror here): only the gateway
         # adapter or whatsapp_group_send.py may post to a group. Refused even unlocked, before any bridge work.
-        if group_guard.gated(chats, normalized_chat_id):
-            reason = (group_guard.block_reason(get_hermes_home(), chats, normalized_chat_id)
+        # Inside Raquel's turn every destination outside the list is refused here too, DMs included.
+        inside = group_guard.contained(get_hermes_home(), str(_policy("WHATSAPP_GROUP_MIRROR_PROFILE")).strip())
+        if group_guard.gated(chats, normalized_chat_id, inside):
+            reason = (group_guard.block_reason(get_hermes_home(), chats, normalized_chat_id, inside)
                       or "envio a grupo só pelo gateway ou whatsapp_group_send.py")
         else:
             reason = None

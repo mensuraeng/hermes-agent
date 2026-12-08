@@ -60,19 +60,25 @@ def block_reason(home: Path, chats: frozenset[str], jid: str, contained: bool = 
     return None
 
 
-# Fail toward holding: any digit (price, quantity, date, deadline) or a money/deadline/commitment word
-# keeps the reply for Alê's OK. Over-holding costs a delay; under-holding costs a promise in a client group.
-_SENSITIVE = re.compile(
-    r"\d|r\$|\b(preco|proposta|orcamento|desconto|valor|custa|custo|reais|mil|pagamento|parcela|boleto|multa"
-    r"|prazo|amanha|hoje|semana que vem|proxima semana|mes que vem|segunda|terca|quarta|quinta|sexta|sabado"
-    r"|domingo|ate dia|fica pronto|compromisso|comprometo|comprometemos|garant\w*|promet\w*|entreg\w*"
-    r"|conclu\w*|finaliz\w*|assum\w*|vamos (fazer|resolver|mandar|enviar|terminar))\b", re.IGNORECASE)
+def contained(home: Path, profile: Optional[str]) -> bool:
+    """True inside the mirror profile's turn (Raquel): the home bound for the turn is its profile dir."""
+    home = Path(home)
+    return bool(profile) and home.name == profile and home.parent.name == "profiles"
+
+
+# Fail closed (revisão 2): a reply leaves without Alê's OK only when every word is courtesy or
+# acknowledgement. Anything else (a number spelled out, "pode contar conosco", a deadline paraphrase)
+# waits. Over-holding costs a delay; under-holding costs a promise in a client group.
+_SAFE = frozenset(
+    "bom boa bons boas dia tarde noite ola oi pessoal equipe todos todas a o e obrigado obrigada obrigados"
+    " obrigadas agradeco recebido recebida recebidos recebidas anotado anotada ciente".split())
 
 
 def sensitive(text: str) -> bool:
-    """Price/proposal/deadline/commitment content: needs Alê's OK before it reaches a group."""
-    plain = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode()
-    return bool(_SENSITIVE.search(plain))
+    """Anything beyond greetings/acknowledgements (price, deadline, commitment...) needs Alê's OK."""
+    plain = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
+    words = re.findall(r"\w+", plain)
+    return bool(words) and (any(c.isdigit() for c in plain) or not set(words) <= _SAFE)
 
 
 class GroupRhythm:
@@ -90,7 +96,9 @@ class GroupRhythm:
         self.path = Path(path) if path else None
         self.clock = clock or (time.time if self.path else time.monotonic)
         self.idle_end, self.first, self.tick, self.rng = idle_end, first, tick, rng
-        self._state: dict[str, list[float]] = {}  # chat -> [anchor (first reply due), last activity]
+        # chat -> [anchor (first reply due), last activity, reserved send time, reserving instance]
+        self._state: dict[str, list[float]] = {}
+        self._owner = float(int.from_bytes(os.urandom(6), "big"))  # one id per process/instance
 
     @contextmanager
     def _synced(self):
@@ -140,11 +148,18 @@ class GroupRhythm:
 
     def send_wait(self, chat: str, tick: bool = False) -> float:
         """Seconds a send to *chat* must wait (a proactive send opens a conversation). ``tick=True``
-        (out-of-band sender) also aligns an active conversation to its next 1-min check."""
+        (out-of-band sender) also aligns an active conversation to its next 1-min check. The send time is
+        reserved in the shared state: another instance (gateway vs sender) gets a later tick, never the same."""
         with self._synced():
             if not self._active(chat):
                 self._start(chat)
-            return self._delay(chat) if tick else max(0.0, self._state[chat][0] - self.clock())
+            st, now = self._state[chat], self.clock()
+            due = now + (self._delay(chat) if tick else max(0.0, st[0] - now))
+            reserved, owner = (st[2], st[3]) if len(st) > 3 else (-math.inf, None)
+            if owner != self._owner:  # another sender holds this tick: take the next one (one reply per tick)
+                due = max(due, reserved + self.tick)
+            self._state[chat] = st[:2] + [max(due, reserved), self._owner]  # reserved before anyone sleeps
+            return due - now
 
     def touch(self, chat: str) -> None:
         with self._synced():
