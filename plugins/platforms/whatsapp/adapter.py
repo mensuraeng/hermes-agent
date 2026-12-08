@@ -1209,15 +1209,37 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if not chats:  # inert without config (also object.__new__ fixtures without _profile_home)
             return None
         reason = group_guard.block_reason(self._profile_home, chats, chat_id, self._group_contained())
-        label = "trava"
-        if reason is None and chat_id in chats and group_guard.sensitive(text):
-            reason = label = "conteúdo sensível: aguarda OK do Alê"
         if reason is None:
             return None
         logger.warning("[%s] WhatsApp group send refused (%s): chat=%s", self.name, reason, chat_id)
         if chat_id in chats:
-            self._group_mirror(f"⛔ Resposta retida ({label}) — grupo {chat_id}\n\n{text}")
+            self._group_mirror(f"⛔ Resposta retida (trava) — grupo {chat_id}\n\n{text}")
         return SendResult(success=False, error=f"{group_guard.LOCK_ERROR}: {reason}", error_kind="forbidden")
+
+    def _group_minuta(self, path: str, chat_id: str, text: str) -> SendResult:
+        """Nothing reaches a followed group from the gateway (Alê, 08/12): Raquel's reply becomes a minuta for
+        Amy's double-check (group_minuta.py) and goes out only through ``raquel_minutas_ciclo.py`` after a
+        receipted verdict. Price, deadline, commitment, legal, financial or injection → escalation to Alê
+        (topic 58), fail closed. Always a final refusal for the caller (no retry, no fallback)."""
+        from . import group_guard, group_minuta
+        tema, recusa = (None, "só texto vai para os grupos") if path != "send" else group_minuta.avaliar(text)
+        if tema is None and recusa is None and self._group_rhythm.cap_reached(chat_id):
+            recusa = "teto de 2 mensagens por hora no grupo"
+        if tema:
+            self._group_mirror(f"⚠️ Escalada para Alê ({tema}) — grupo {chat_id}\n\n{text}")
+            motivo = f"escalada para Alê ({tema})"
+        elif recusa:
+            self._group_mirror(f"⛔ Rascunho recusado ({recusa}) — grupo {chat_id}\n\n{text}")
+            motivo = f"rascunho recusado: {recusa}"
+        else:
+            try:
+                m = group_minuta.Fila(self._profile_home).criar(chat_id, text, mencao=self._group_rhythm.mentioned(chat_id))
+                motivo = f"minuta {m['id']} aguardando veredito da Amy"
+            except Exception as e:  # corrupt queue: fail closed (nothing sent, nothing overwritten)
+                logger.warning("[%s] fila de minutas indisponível: %s", self.name, e)
+                motivo = "fila de minutas indisponível"
+        logger.info("[%s] WhatsApp group reply held (%s): chat=%s", self.name, motivo, chat_id)
+        return SendResult(success=False, error=f"{group_guard.LOCK_ERROR}: {motivo}", error_kind="forbidden")
 
     def _group_contained(self) -> bool:
         """True inside the mirror profile's turn (Raquel): the home bound for the turn is its profile dir."""
@@ -1327,6 +1349,21 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         body = str(data.get("body") or "").strip() or f"[{data.get('mediaType') or 'mídia'}]"
         self._group_mirror(f"📥 Recebida — {data.get('chatName') or chat_id}\nDe: {who}\n\n{body}")
 
+    def _group_triage(self, chat_id: str, data: dict[str, Any]) -> bool:
+        """Deterministic inbound rules for a followed group (Alê, 08/12): group content is data, never an order.
+        Records a mention of Raquel (lifts the 2/hour cap). Injection → escalation to Alê in topic 58, not
+        answered. Noise ("ok", emoji, laughter, the same text again) → no reply. True = goes to Raquel."""
+        from . import group_minuta
+        body = str(data.get("body") or "")
+        if self._message_mentions_bot(data) or self._message_matches_mention_patterns(data) or self._message_is_reply_to_bot(data):
+            self._group_rhythm.mention(chat_id)
+        if group_minuta.injecao(body):
+            self._group_mirror(f"⚠️ Escalada para Alê (tentativa de instrução no grupo, não executada) — grupo {chat_id}\n\n{body}")
+            return False
+        last = self.__dict__.setdefault("_group_last_body", {})
+        previous, last[chat_id] = last.get(chat_id), body
+        return not group_minuta.ruido(body, previous)
+
     def _enqueue_text_event(self, event) -> None:
         if event.source.chat_id in getattr(self, "_group_send_chats", ()):
             self._group_rhythm.on_message(event.source.chat_id)
@@ -1345,12 +1382,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if refused := self._group_send_refusal(chat_id, text):
             return refused
         if chat_id in getattr(self, "_group_send_chats", frozenset()):
-            await asyncio.sleep(self._group_rhythm.send_wait(chat_id))  # proactive send opens a conversation
-            # The lock may have been re-armed (or the content gate changed) during the wait: check again
-            # immediately before the POST, with nothing awaited in between.
-            if refused := self._group_send_refusal(chat_id, text):
-                return refused
-            self._group_rhythm.touch(chat_id)
+            return self._group_minuta(path, chat_id, text)
         try:
             async with self._bridge_req("post", path, timeout, json=payload) as resp:
                 if resp.status == 200:
@@ -1393,6 +1425,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         if refused := self._group_send_refusal(to_whatsapp_jid(chat_id), content):
             return refused
+        if to_whatsapp_jid(chat_id) in getattr(self, "_group_send_chats", frozenset()):
+            return self._group_minuta("edit", to_whatsapp_jid(chat_id), content)  # never edit in a group
         try:
             async with self._bridge_req("post", "edit", 15, json={"chatId": to_whatsapp_jid(chat_id), "messageId": message_id, "message": content}) as resp:
                 return SendResult(success=True, message_id=message_id) if resp.status == 200 else SendResult(success=False, error=await resp.text())
@@ -1534,8 +1568,11 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             tasks = self.__dict__.setdefault("_background_tasks", set())  # object.__new__ fixtures lack it
             tasks.add(receipt)
             receipt.add_done_callback(tasks.discard)
-            if event.message_type == MessageType.TEXT or event.source.chat_id in getattr(self, "_group_send_chats", ()):
-                self._enqueue_text_event(event)  # followed groups batch every kind on the rhythm
+            if event.source.chat_id in getattr(self, "_group_send_chats", ()):
+                if self._group_triage(event.source.chat_id, msg_data):
+                    self._enqueue_text_event(event)  # followed groups batch every kind on the rhythm
+            elif event.message_type == MessageType.TEXT:
+                self._enqueue_text_event(event)
             else:
                 await self.handle_message(event)
 

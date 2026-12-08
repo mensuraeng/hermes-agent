@@ -41,35 +41,20 @@ async def test_inbound_roteada_loga_grupo_curto_e_hash(env, runner, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_envio_loga_copia_58_e_readback_com_status(env, runner, monkeypatch, caplog):
+async def test_r15_grupo_vira_minuta_sem_envio_nem_readback(env, runner, monkeypatch, caplog):
+    """Revisão 15: o gateway não envia mais a grupo (só minuta para a Amy); readback e cópia 💬 só no envio
+    da minuta liberada pelo ciclo, nunca aqui. Era test_envio_loga_copia_58_e_readback_com_status."""
+    from tests.gateway.test_whatsapp_raquel_groups import RASCUNHO
     _unlock(env)
-    adapter, _, _ = _adapter(monkeypatch)
-    adapter._group_confirm_timeout = 0.05
-    h = hash_for_log(GESTAO)
-    with caplog.at_level(logging.INFO):
-        await adapter.send(GESTAO, "Bom dia")
-        await _drain()
-        adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "server_ack"})
-        adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "delivery_ack"})  # só o 1º ack loga
-        await asyncio.sleep(0.1)
-    assert _lines(caplog) == [f"raquel_grupos: cópia 58 confirmada grupo=gestao-de-ativos chat={h}",
-                              f"raquel_grupos: readback concluído grupo=gestao-de-ativos chat={h} status=server_ack"]
-
-
-@pytest.mark.asyncio
-async def test_readback_erro_e_sem_confirmacao_logam_status(env, runner, monkeypatch, caplog):
-    _unlock(env)
-    adapter, _, _ = _adapter(monkeypatch)
+    adapter, calls, _ = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
     with caplog.at_level(logging.INFO):
-        await adapter.send(GESTAO, "Bom dia")
-        adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
-        await adapter.send(GALPAO, "Boa tarde, equipe")
-        await asyncio.sleep(0.1)
+        r = await adapter.send(GESTAO, RASCUNHO)
         await _drain()
-    rb = [l for l in _lines(caplog) if "readback" in l]
-    assert rb == [f"raquel_grupos: readback concluído grupo=gestao-de-ativos chat={hash_for_log(GESTAO)} status=error",
-                  f"raquel_grupos: readback concluído grupo=galpao-ida-da-silva chat={hash_for_log(GALPAO)} status=sem_confirmacao"]
+        await asyncio.sleep(0.1)
+    assert not r.success and "minuta" in (r.error or "")
+    assert [c for c in calls if c[1] == "/send"] == []
+    assert [l for l in _lines(caplog) if "readback" in l or "cópia 58 confirmada" in l] == []
 
 
 @pytest.mark.asyncio

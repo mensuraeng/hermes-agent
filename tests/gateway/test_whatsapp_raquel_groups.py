@@ -19,6 +19,8 @@ GALPAO = "120363413986092725@g.us"
 OTHER_GROUP = "120363000000000000@g.us"
 DM = "5511999990000@s.whatsapp.net"
 SENDER = "5511988887777@s.whatsapp.net"
+RASCUNHO = ("Bom dia, equipe.\nA armação da laje do bloco B foi liberada pela fiscalização.\n"
+            "Fonte: pendência 12 da obra Galpão.\nAção: Marcos, confirme a equipe de concretagem aqui.")
 
 
 class _Resp:
@@ -118,17 +120,19 @@ async def test_lock_never_touches_dms(env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unlocked_sends_only_to_the_two_groups(env, monkeypatch):
+async def test_unlocked_group_reply_becomes_a_minuta_never_a_send(env, monkeypatch):
+    """Alê 08/12: unlocked, the gateway still sends nothing to a group; the reply waits for Amy's verdict."""
+    from plugins.platforms.whatsapp.group_minuta import Fila
     _unlock(env)
-    adapter, calls, tg = _adapter(monkeypatch)
-    assert (await adapter.send(GESTAO, "Bom dia")).success
-    assert (await adapter.send(GALPAO, "Boa tarde")).success
-    r = await adapter.send(OTHER_GROUP, "Bom dia")
+    adapter, calls, _ = _adapter(monkeypatch)
+    for chat in (GESTAO, GALPAO):
+        r = await adapter.send(chat, RASCUNHO)
+        assert not r.success and "aguardando veredito da Amy" in r.error and adapter._send_retry_is_final(r)
+    r = await adapter.send(OTHER_GROUP, RASCUNHO)
     assert not r.success and "fora da lista" in r.error
     await _drain()
-    assert [j["chatId"] for _, _, j in calls] == [GESTAO, GALPAO]
-    sent = [c for _, c, _ in tg.sent if "enviada" in c]
-    assert len(sent) == 2 and "3EB0MID" in sent[0]
+    assert calls == []
+    assert sorted(m["grupo"] for m in Fila(env).todas()) == sorted([GESTAO, GALPAO])
 
 
 @pytest.mark.asyncio
@@ -178,10 +182,9 @@ async def test_inbound_is_mirrored_with_sender_and_sender_id_reaches_context(env
 
 @pytest.mark.asyncio
 async def test_delivery_status_confirms_the_send(env, monkeypatch):
-    _unlock(env)
     adapter, _, tg = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
-    await adapter.send(GESTAO, "Bom dia")
+    adapter._group_track_sent(GESTAO, SendResult(success=True, message_id="3EB0MID"), "Bom dia")
     adapter._group_confirm_delivery({"event": "delivery_status", "messageId": "3EB0MID", "status": "server_ack"})
     await asyncio.sleep(0.1)
     assert not any("Conferência falhou" in c for _, c, _ in tg.sent)
@@ -189,10 +192,9 @@ async def test_delivery_status_confirms_the_send(env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_missing_confirmation_warns_in_topic(env, monkeypatch):
-    _unlock(env)
     adapter, _, tg = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
-    await adapter.send(GESTAO, "Bom dia")
+    adapter._group_track_sent(GESTAO, SendResult(success=True, message_id="3EB0MID"), "Bom dia")
     await asyncio.sleep(0.1)
     await _drain()
     assert any("Conferência falhou" in c and "3EB0MID" in c for _, c, _ in tg.sent)
@@ -200,12 +202,10 @@ async def test_missing_confirmation_warns_in_topic(env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_error_status_and_empty_message_id_warn(env, monkeypatch):
-    _unlock(env)
     adapter, _calls, tg = _adapter(monkeypatch)
-    await adapter.send(GESTAO, "Bom dia")
+    adapter._group_track_sent(GESTAO, SendResult(success=True, message_id="3EB0MID"), "Bom dia")
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
-    adapter._bridge_req = lambda *a, **k: _Resp({})  # bridge returns no messageId
-    await adapter.send(GALPAO, "Boa tarde, equipe")
+    adapter._group_track_sent(GALPAO, SendResult(success=True, message_id=None), "Boa tarde, equipe")
     await _drain()
     warns = [c for _, c, _ in tg.sent if "Conferência falhou" in c]
     assert any("erro" in c for c in warns) and any("não devolveu messageId" in c for c in warns)
@@ -214,8 +214,10 @@ async def test_error_status_and_empty_message_id_warn(env, monkeypatch):
 @pytest.mark.asyncio
 async def test_mirror_failure_never_breaks_whatsapp(env, monkeypatch):
     _unlock(env)
-    adapter, _, _ = _adapter(monkeypatch, tg=_Telegram(ok=False))
-    assert (await adapter.send(GESTAO, "Bom dia")).success
+    adapter, calls, _ = _adapter(monkeypatch, tg=_Telegram(ok=False))
+    assert (await adapter.send(DM, "oi")).success and len(calls) == 1
+    r = await adapter.send(GESTAO, RASCUNHO)  # the minuta is still created when topic 58 fails
+    assert "aguardando veredito" in r.error
     monkeypatch.setattr(adapter, "_group_mirror_adapter", lambda: None)
     assert await adapter._group_mirror_send("x") is False
 
@@ -347,8 +349,10 @@ async def test_adapter_batches_group_messages_on_rhythm(env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_proactive_group_send_waits_the_rhythm(env, monkeypatch):
+async def test_proactive_group_send_waits_nothing_in_the_gateway(env, monkeypatch):
+    """The 3-5 min wait now lives in the minuta's deadline (Amy's window); the gateway never sleeps on it."""
     import plugins.platforms.whatsapp.adapter as mod
+    from plugins.platforms.whatsapp.group_minuta import Fila
     _unlock(env)
     adapter, calls, _ = _adapter(monkeypatch)
     adapter._group_rhythm, _, _ = _rhythm(first=210.0)
@@ -358,9 +362,11 @@ async def test_proactive_group_send_waits_the_rhythm(env, monkeypatch):
         slept.append(s)
         await real_sleep(0)
     monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
-    assert (await adapter.send(GESTAO, "Bom dia")).success
-    assert slept[0] == 210.0 and len(calls) == 1
+    r = await adapter.send(GESTAO, RASCUNHO)
     monkeypatch.setattr(mod.asyncio, "sleep", real_sleep)
+    assert not r.success and calls == [] and slept == []
+    (m,) = Fila(env).todas()
+    assert 180.0 <= m["prazo"] - m["criado_em"] <= 300.0
 
 
 # ── content: price/proposal/deadline/commitment waits for Alê's OK ─────────────────────────────
@@ -376,35 +382,28 @@ def test_sensitive_content_detection():
 
 
 @pytest.mark.asyncio
-async def test_sensitive_reply_is_held_even_unlocked(env, monkeypatch):
+async def test_sensitive_reply_is_escalated_even_unlocked(env, monkeypatch):
+    from plugins.platforms.whatsapp.group_minuta import Fila
     _unlock(env)
     adapter, calls, tg = _adapter(monkeypatch)
     r = await adapter.send(GALPAO, "A proposta é R$ 50 mil com prazo de 30 dias")
-    assert not r.success and "sensível" in r.error and adapter._send_retry_is_final(r)
+    assert not r.success and "escalada para Alê (preço)" in r.error and adapter._send_retry_is_final(r)
     assert (await adapter.send(DM, "o preço é X")).success  # DMs are outside this guard
     await _drain()
-    assert [j["chatId"] for _, _, j in calls] == [DM]
-    assert any("retida (conteúdo sensível" in c for _, c, _ in tg.sent)
+    assert [j["chatId"] for _, _, j in calls] == [DM] and Fila(env).todas() == []
+    assert any("Escalada para Alê (preço)" in c for _, c, _ in tg.sent)
 
 
 # ── revisão independente 1 (F1-F4, F8, F9): every gate at every entry point ─────────────────
 
 
 @pytest.mark.asyncio
-async def test_f1_relock_during_rhythm_wait_sends_nothing(env, monkeypatch):
-    import plugins.platforms.whatsapp.adapter as mod
+async def test_f1_relock_sends_nothing(env, monkeypatch):
     from plugins.platforms.whatsapp.group_guard import UNLOCK_SENTINEL
     _unlock(env)
     adapter, calls, tg = _adapter(monkeypatch)
-    adapter._group_rhythm, _, _ = _rhythm(first=210.0)
-    real_sleep = asyncio.sleep
-
-    async def relock_while_waiting(s):
-        (env / UNLOCK_SENTINEL).unlink(missing_ok=True)  # Leonard re-arms the lock mid-wait
-        await real_sleep(0)
-    monkeypatch.setattr(mod.asyncio, "sleep", relock_while_waiting)
-    r = await adapter.send(GESTAO, "Bom dia")
-    monkeypatch.setattr(mod.asyncio, "sleep", real_sleep)
+    (env / UNLOCK_SENTINEL).unlink()  # Leonard re-arms the lock
+    r = await adapter.send(GESTAO, RASCUNHO)
     await _drain()
     assert not r.success and "trava ligada" in r.error and calls == []
     assert any("retida (trava)" in c for _, c, _ in tg.sent)
@@ -467,19 +466,19 @@ async def test_f8_group_twins_and_raquel_turn_destinations_are_refused(env, monk
         for chat in (DM, "5511999990000@lid", OTHER_GROUP):
             r = await adapter.send(chat, "Bom dia")
             assert not r.success and "fora da lista" in r.error, chat
-        assert (await adapter.send(GESTAO, "Bom dia")).success  # the listed groups still work
+        r = await adapter.send(GESTAO, RASCUNHO)  # the listed groups still get a minuta
+        assert "aguardando veredito" in r.error
     finally:
         hermes_scope.pop_state(tok)
         secret_scope.reset_multiplex_context(mtok)
-    assert [j["chatId"] for _, _, j in calls] == [GESTAO]
+    assert calls == []
 
 
 @pytest.mark.asyncio
 async def test_f9_error_after_server_ack_still_warns(env, monkeypatch):
-    _unlock(env)
     adapter, _, tg = _adapter(monkeypatch)
     adapter._group_confirm_timeout = 0.05
-    await adapter.send(GESTAO, "Bom dia")
+    adapter._group_track_sent(GESTAO, SendResult(success=True, message_id="3EB0MID"), "Bom dia")
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "server_ack"})
     adapter._group_confirm_delivery({"messageId": "3EB0MID", "status": "error"})
     await asyncio.sleep(0.1)
@@ -502,9 +501,9 @@ async def test_r2_f3_paraphrases_need_ale_ok_and_only_courtesy_passes(env, monke
         assert not sensitive(t), t
     _unlock(env)
     adapter, calls, _ = _adapter(monkeypatch)
-    r = await adapter.send(GESTAO, "O serviço sai por quinhentos")
+    r = await adapter.send(GESTAO, "O serviço sai por quinhentos")  # no source, no action: refused draft
     await _drain()
-    assert not r.success and "sensível" in r.error and calls == []
+    assert not r.success and "rascunho recusado" in r.error and calls == []
 
 
 def test_r2_f4_two_senders_reserve_distinct_ticks(tmp_path):
@@ -558,29 +557,20 @@ async def test_r3_a_unicode_content_is_never_courtesy(env, monkeypatch):
     adapter, calls, _ = _adapter(monkeypatch)
     for t in ("￥五百", "💰١٠٠"):
         r = await adapter.send(GESTAO, t)
-        assert not r.success and "sensível" in r.error, t
+        assert not r.success and "rascunho recusado" in r.error, t
     await _drain()
     assert calls == []
 
 
 @pytest.mark.asyncio
-async def test_r3_c_same_adapter_concurrent_sends_take_distinct_ticks(env, monkeypatch):
-    import plugins.platforms.whatsapp.adapter as mod
-    from plugins.platforms.whatsapp.group_guard import GroupRhythm
+async def test_r3_c_same_adapter_concurrent_replies_become_distinct_minutas(env, monkeypatch):
+    from plugins.platforms.whatsapp.group_minuta import Fila
     _unlock(env)
     adapter, calls, _ = _adapter(monkeypatch)
-    adapter._group_rhythm = GroupRhythm(clock=lambda: 1000.0, rng=lambda a, b: 240.0)
-    waits, real_sleep = [], asyncio.sleep
-
-    async def fake_sleep(sec):
-        waits.append(sec)
-        await real_sleep(0)
-    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
-    out = await asyncio.gather(adapter.send(GESTAO, "Bom dia"), adapter.send(GESTAO, "Boa tarde"))
-    monkeypatch.setattr(mod.asyncio, "sleep", real_sleep)
+    out = await asyncio.gather(adapter.send(GESTAO, RASCUNHO), adapter.send(GESTAO, RASCUNHO.replace("bloco B", "bloco C")))
     await _drain()
-    assert all(r.success for r in out) and len(calls) == 2
-    assert sorted(waits[:2]) == [240.0, 300.0]  # one batch per group per minute, same instance included
+    assert not any(r.success for r in out) and calls == []
+    assert len({m["id"] for m in Fila(env).todas()}) == 2
 
 
 def test_r14_conversation_ends_after_15_min_without_message(env, monkeypatch):

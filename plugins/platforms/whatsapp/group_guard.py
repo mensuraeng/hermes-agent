@@ -39,8 +39,16 @@ def parse_target(raw: str) -> Optional[tuple[str, Optional[str]]]:
     return (chat, thread or None) if chat else (raw, None)
 
 
-def lock_on(home: Path) -> bool:
-    return not (Path(home) / UNLOCK_SENTINEL).exists()
+def lock_on(home: Path, jid: Optional[str] = None) -> bool:
+    """Locked unless the sentinel exists. A sentinel listing group JIDs unlocks only those (Leonard's test
+    group); an empty one keeps the old meaning (every listed group). Unreadable → locked."""
+    try:
+        fd = os.open(Path(home) / UNLOCK_SENTINEL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:  # missing, symlink, unreadable
+        return True
+    with os.fdopen(fd, "rb") as f:
+        scope = parse_chats(f.read(4096).decode("utf-8", "replace").replace("\n", ","))
+    return bool(scope) and str(jid or "").strip() not in scope
 
 
 def gated(chats: frozenset[str], jid: str, contained: bool = False) -> bool:
@@ -53,7 +61,7 @@ def block_reason(home: Path, chats: frozenset[str], jid: str, contained: bool = 
     """Why a send to *jid* is refused, or None when allowed. Called again right before every POST."""
     if not gated(chats, jid, contained):
         return None
-    if lock_on(home):
+    if lock_on(home, jid):
         return "trava ligada"
     if str(jid or "").strip() not in chats:  # exact canonical spelling only (no @G.US, no @lid twin)
         return "destino fora da lista liberada"
@@ -179,6 +187,32 @@ class GroupRhythm:
             due = max(due, reserved + self.tick)  # this tick is taken: the next one
             self._state[chat] = st[:2] + [due]  # reserved before anyone sleeps
             return due - now
+
+    # ── 2 messages per hour per group, unless Raquel was mentioned since the last send (Alê, 08/12) ──
+
+    def mention(self, chat: str) -> None:
+        with self._synced():
+            self._state[f"mencao:{chat}"] = [self.clock()]
+
+    def _mentioned(self, chat: str) -> bool:
+        sent = self._state.get(f"envios:{chat}") or [-math.inf]
+        return (self._state.get(f"mencao:{chat}") or [-math.inf])[0] > max(sent)
+
+    def mentioned(self, chat: str) -> bool:
+        """Raquel was mentioned (or replied to) after the group's last send."""
+        with self._synced():
+            return self._mentioned(chat)
+
+    def cap_reached(self, chat: str, limit: int = 2, window: float = 3600.0) -> bool:
+        with self._synced():
+            now = self.clock()
+            sent = [t for t in self._state.get(f"envios:{chat}", []) if now - t < window]
+            return len(sent) >= limit and not self._mentioned(chat)
+
+    def count_send(self, chat: str, window: float = 3600.0) -> None:
+        with self._synced():
+            now = self.clock()
+            self._state[f"envios:{chat}"] = [t for t in self._state.get(f"envios:{chat}", []) if now - t < window] + [now]
 
     def touch(self, chat: str) -> None:
         with self._synced():
