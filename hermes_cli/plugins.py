@@ -790,6 +790,40 @@ sys.modules[PluginContext.__module__].PluginManager = PluginManager
 
 # Module-level singleton & convenience functions.
 
+def _gravar_raquel_grupos_procedencia(msg: str) -> None:
+    """Carry (Raquel nos grupos): grava a linha de procedência em ``<home>/state/raquel_grupos_procedencia.json``
+    (0600, não gira com o agent.log), uma entrada por PID vivo; entradas de PIDs mortos saem. O verificador do
+    Leonard só aceita a entrada do PID servido gravada depois do lstart. Nunca falha a descoberta."""
+    import time
+    try:
+        st = get_hermes_home() / "state" / "raquel_grupos_procedencia.json"
+        st.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dados = json.loads(st.read_text())
+        except Exception:
+            dados = {}
+        dados = dados if isinstance(dados, dict) else {}
+
+        def vivo(k: str) -> bool:
+            try:
+                os.kill(int(k), 0)
+            except PermissionError:
+                return True
+            except (OSError, ValueError):
+                return False
+            return True
+        dados = {k: v for k, v in dados.items() if vivo(k)}
+        dados[str(os.getpid())] = {"pid": os.getpid(), "gravado_em": int(time.time()), "linha": msg}
+        # ponytail: sem trava entre processos; duas partidas simultâneas podem perder uma entrada (o log fica de 2ª fonte)
+        tmp = st.with_name(f".{st.name}.{os.getpid()}")
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(dados, fh, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, st)
+    except Exception as exc:
+        logger.warning("raquel_grupos procedência: estado não gravado (%s)", type(exc).__name__)
+
+
 def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None:
     """Carry (Raquel nos grupos): registra em INFO, na partida, de onde vieram os comandos ``raquel_grupos_*``
     deste processo (pid, para ligar a linha ao PID servido): realpath do plugin ``raquel-grupos``, sha da listagem dos arquivos (formato e ``sha do
@@ -817,8 +851,10 @@ def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None
         handlers = sorted(
             f"{e.name}={os.path.realpath(inspect.getsourcefile(e.handler) or '?')}"
             for e in registry.get_all_entries() if e.name.startswith("raquel_grupos_") or e.toolset == "raquel_grupos")
-        logger.info("raquel_grupos procedência: pid=%d realpath=%s sha_plugin=%s sha_manifesto=%s handlers=%s",
-                    os.getpid(), root, sha_plugin, sha_manifesto, ",".join(handlers))
+        msg = (f"raquel_grupos procedência: pid={os.getpid()} realpath={root} sha_plugin={sha_plugin} "
+               f"sha_manifesto={sha_manifesto} handlers={','.join(handlers)}")
+        logger.info("%s", msg)
+        _gravar_raquel_grupos_procedencia(msg)
     except Exception as exc:
         logger.warning("raquel_grupos procedência: não registrada (%s)", type(exc).__name__)
 
