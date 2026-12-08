@@ -791,6 +791,32 @@ sys.modules[PluginContext.__module__].PluginManager = PluginManager
 # Module-level singleton & convenience functions.
 
 _RAQUEL_GRUPOS_PROCEDENCIA_MAX = 32
+_RAQUEL_GRUPOS_PROCEDENCIA_TETO = 64 * 1024  # bytes; estado maior conta como corrompido
+_RAQUEL_GRUPOS_PROCEDENCIA_PRAZO = 1.0  # s; teto total da gravação (best effort)
+
+
+class _RecusaProcedencia(Exception):
+    """O caminho existe mas não é um arquivo regular do usuário com um único link."""
+
+
+def _abrir_raquel_grupos(caminho: Path, flags: int, nome: str) -> int:
+    """Revisão 13: única porta de abertura do estado, da trava e do tmp. Nunca segue symlink (``O_NOFOLLOW``), nunca
+    bloqueia na abertura (``O_NONBLOCK``: FIFO sem escritor, dispositivo), não vaza para filhos (``O_CLOEXEC``) e
+    valida o descritor com ``fstat``: só segue se for regular, do mesmo uid e com ``nlink`` 1."""
+    import stat
+    fd = os.open(caminho, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        s = os.fstat(fd)
+        if not stat.S_ISREG(s.st_mode):
+            raise _RecusaProcedencia(f"{nome} não é arquivo regular")
+        if s.st_uid != os.getuid():
+            raise _RecusaProcedencia(f"{nome} de outro usuário")
+        if s.st_nlink != 1:
+            raise _RecusaProcedencia(f"{nome} com {s.st_nlink} links")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _gravar_raquel_grupos_procedencia(msg: str) -> None:
@@ -799,42 +825,59 @@ def _gravar_raquel_grupos_procedencia(msg: str) -> None:
     Leonard só aceita a entrada do PID servido gravada depois do lstart. Nunca falha a descoberta.
 
     Revisão 11: todo processo que carrega o plugin grava (gateway, mas também subprocessos de cron e CLI). Por isso
-    o merge é feito sob ``flock`` num arquivo de trava 0600 (lê, junta e troca atomicamente dentro da trava: um
-    cron que grava junto com a partida do gateway não apaga a entrada dele); arquivo existente corrompido não é
-    sobrescrito (fica para o verificador reprovar); no máximo ``_RAQUEL_GRUPOS_PROCEDENCIA_MAX`` entradas, com as
-    do gateway (``gateway run`` no argv) mantidas primeiro e depois as mais novas; a do próprio processo sempre fica.
+    o merge é feito sob ``flock`` num arquivo de trava 0600; arquivo existente corrompido não é sobrescrito (fica
+    para o verificador reprovar); no máximo ``_RAQUEL_GRUPOS_PROCEDENCIA_MAX`` entradas, com as do gateway
+    (``gateway run`` no argv) mantidas primeiro e depois as mais novas; a do próprio processo sempre fica.
 
-    Revisão 12: a trava nunca segura a partida. ``LOCK_NB`` com até 10 tentativas de 0,1 s (≤ ~1 s); sem a trava
-    (outro processo parado com ela), uma linha de aviso e o estado não é gravado nesta partida (a procedência segue
-    no agent.log). A trava é aberta sem seguir symlink e posta em 0600 com ``fchmod`` (uma pré-existente 0666 vira
-    0600; se não for do usuário, o ``fchmod`` falha e o estado não é gravado)."""
+    Revisão 12: ``LOCK_NB`` em passos de 0,1 s; sem a trava, uma linha de aviso e o estado não é gravado.
+
+    Revisão 13: toda abertura (trava, estado e tmp) passa por ``_abrir_raquel_grupos`` (sem seguir symlink, sem
+    bloquear, ``fstat``: regular, mesmo uid, ``nlink`` 1). Qualquer outro caso (symlink, FIFO, diretório, socket,
+    dispositivo, hard link, outro dono) pula a gravação com 1 aviso. Leitura com teto de 64 KiB (acima: corrompido).
+    Gravação atômica: tmp exclusivo 0600 no mesmo diretório, ``fsync`` e ``os.replace``. Teto total de 1 s. Estado
+    corrompido é posto em 0600 pelo próprio descritor já validado (conteúdo intacto)."""
+    import errno
     import fcntl
     import time
+    limite = time.monotonic() + _RAQUEL_GRUPOS_PROCEDENCIA_PRAZO
     try:
         st = get_hermes_home() / "state" / "raquel_grupos_procedencia.json"
         st.parent.mkdir(parents=True, exist_ok=True)
-        trava = os.open(st.with_name(".raquel_grupos_procedencia.lock"),
-                        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        trava = _abrir_raquel_grupos(st.with_name(".raquel_grupos_procedencia.lock"), os.O_RDWR | os.O_CREAT, "trava")
         try:
             os.fchmod(trava, 0o600)
-            for _ in range(10):
+            while True:
                 try:
                     fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    if time.monotonic() + 0.1 > limite:
+                        logger.warning("raquel_grupos procedência: trava ocupada há ~1 s, estado não gravado "
+                                       "(segue no agent.log)")
+                        return
                     time.sleep(0.1)
-            else:
-                logger.warning("raquel_grupos procedência: trava ocupada há ~1 s, estado não gravado (segue no agent.log)")
-                return
             try:
-                dados = json.loads(st.read_text())
+                fd = _abrir_raquel_grupos(st, os.O_RDONLY, "estado")
             except FileNotFoundError:
                 dados = {}
-            except Exception:
-                dados = None
-            if not isinstance(dados, dict):
-                logger.warning("raquel_grupos procedência: estado existente inválido, não sobrescrito")
-                return
+            else:
+                try:
+                    bruto = b""
+                    while len(bruto) <= _RAQUEL_GRUPOS_PROCEDENCIA_TETO:
+                        bloco = os.read(fd, _RAQUEL_GRUPOS_PROCEDENCIA_TETO + 1 - len(bruto))
+                        if not bloco:
+                            break
+                        bruto += bloco
+                    try:
+                        dados = json.loads(bruto) if len(bruto) <= _RAQUEL_GRUPOS_PROCEDENCIA_TETO else None
+                    except ValueError:
+                        dados = None
+                    if not isinstance(dados, dict):
+                        os.fchmod(fd, 0o600)  # O1: corrompido fica intacto, mas não legível por outros
+                        logger.warning("raquel_grupos procedência: estado existente inválido, não sobrescrito")
+                        return
+                finally:
+                    os.close(fd)
 
             def vivo(k: str) -> bool:
                 try:
@@ -855,15 +898,30 @@ def _gravar_raquel_grupos_procedencia(msg: str) -> None:
             argv = sys.argv[1:]
             gw = any(argv[i:i + 2] == ["gateway", "run"] for i in range(len(argv)))
             dados[eu] = {"pid": os.getpid(), "gravado_em": int(time.time()), "linha": msg, "gateway": gw}
-            tmp = st.with_name(f".{st.name}.{eu}")
-            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as fh:
-                json.dump(dados, fh, ensure_ascii=False)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, st)
+            if time.monotonic() > limite:
+                logger.warning("raquel_grupos procedência: prazo de 1 s esgotado, estado não gravado")
+                return
+            tmp = st.with_name(f".{st.name}.{eu}.{os.urandom(4).hex()}")
+            fd = _abrir_raquel_grupos(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, "tmp")
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.write(fd, json.dumps(dados, ensure_ascii=False).encode())
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(tmp, st)
+            except BaseException:
+                with suppress(OSError):
+                    os.unlink(tmp)
+                raise
         finally:
             os.close(trava)  # solta o flock
     except Exception as exc:
-        logger.warning("raquel_grupos procedência: estado não gravado (%s)", type(exc).__name__)
+        motivo = str(exc) if isinstance(exc, _RecusaProcedencia) else type(exc).__name__
+        if isinstance(exc, OSError) and exc.errno in errno.errorcode:
+            motivo += f" {errno.errorcode[exc.errno]}"
+        logger.warning("raquel_grupos procedência: estado não gravado (%s)", motivo)
 
 
 def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None:

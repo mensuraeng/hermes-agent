@@ -192,6 +192,7 @@ def test_state_write_failure_does_not_stop_plugin_load(tmp_path, monkeypatch, ca
         pm.discover_and_load()
     assert any(lp.enabled and lp.manifest.name == "raquel-grupos" for lp in pm._plugins.values())
     assert any("estado não gravado (OSError)" in r.getMessage() for r in caplog.records)
+    assert not [f for f in (home / "state").iterdir() if f.name.startswith(".raquel_grupos_procedencia.json.")]
 
 
 def test_state_merge_keeps_gateway_entry_and_fixes_lock_mode(tmp_path, monkeypatch):
@@ -241,3 +242,161 @@ def test_state_gateway_flag_from_argv(tmp_path, monkeypatch):
     monkeypatch.setattr(plugins_mod.sys, "argv", ["-c", "gateway", "run", "--external-supervisor"])
     plugins_mod._gravar_raquel_grupos_procedencia("gw")
     assert json.loads(st.read_text())[str(os.getpid())]["gateway"] is True
+
+
+# Revisão 13: toda abertura do estado e da trava é O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC + fstat (regular, mesmo uid,
+# nlink 1). Qualquer outro tipo pula a gravação com 1 aviso, rápido, sem tocar no alvo; o plugin carrega.
+
+import json as _json
+import stat as _stat
+import threading as _threading
+import time as _time
+
+import pytest
+
+TIPOS = ["fifo", "symlink_fifo", "symlink_arquivo", "diretorio", "socket", "hard_link", "enorme", "dev_zero"]
+ALVO = _json.dumps({"1": {"pid": 1, "gravado_em": 1, "linha": "VEIO_DO_ALVO", "gateway": True}})
+
+
+def _cria(tipo, p, monkeypatch):
+    """Põe no caminho ``p`` (estado ou trava) o tipo pedido; devolve o arquivo-alvo, quando há um."""
+    import socket
+    fora = p.parent.parent / f"fora-{p.name}"
+    if tipo == "fifo":
+        os.mkfifo(p)
+    elif tipo == "symlink_fifo":
+        os.mkfifo(fora)
+        p.symlink_to(fora)
+    elif tipo == "symlink_arquivo":
+        fora.write_text(ALVO)
+        p.symlink_to(fora)
+        return fora
+    elif tipo == "diretorio":
+        p.mkdir()
+    elif tipo == "socket":
+        monkeypatch.chdir(p.parent)  # AF_UNIX tem limite de ~104 bytes no caminho
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(p.name)
+        return s
+    elif tipo == "hard_link":
+        fora.write_text(ALVO)
+        os.link(fora, p)
+        return fora
+    elif tipo == "enorme":
+        p.write_text(ALVO + " " * (70 * 1024))  # JSON válido, mas acima do teto de 64 KiB
+    elif tipo == "dev_zero":
+        p.symlink_to("/dev/zero")
+    return None
+
+
+def _roda(alvo, *args):
+    t0 = _time.monotonic()
+    t = _threading.Thread(target=alvo, args=args, daemon=True)
+    t.start()
+    t.join(5)
+    return t, _time.monotonic() - t0
+
+
+@pytest.mark.parametrize("tipo", TIPOS)
+@pytest.mark.parametrize("onde", ["estado", "trava"])
+def test_state_and_lock_special_files_skip_fast(tmp_path, monkeypatch, caplog, onde, tipo):
+    st = _estado(tmp_path, monkeypatch)
+    p = st if onde == "estado" else st.with_name(".raquel_grupos_procedencia.lock")
+    extra = _cria(tipo, p, monkeypatch)
+    antes = os.lstat(p)
+    conteudo_alvo = extra.read_text() if isinstance(extra, type(p)) else None
+    with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+        t, dt = _roda(plugins_mod._gravar_raquel_grupos_procedencia, "linha-r13")
+    assert not t.is_alive(), f"{onde} {tipo}: o writer ficou preso"
+    assert dt < 1.5
+    avisos = [r.getMessage() for r in caplog.records if "raquel_grupos procedência" in r.getMessage()]
+    depois = os.lstat(p)
+    assert _stat.S_IFMT(depois.st_mode) == _stat.S_IFMT(antes.st_mode) and depois.st_ino == antes.st_ino
+    if conteudo_alvo is not None:
+        assert extra.read_text() == conteudo_alvo  # alvo intacto
+    assert not [f for f in st.parent.iterdir() if f.name.startswith(".raquel_grupos_procedencia.json.")]
+    if onde == "trava" and tipo == "enorme":  # trava regular grande é uma trava válida: grava normalmente
+        assert avisos == []
+        assert _json.loads(st.read_text())[str(os.getpid())]["linha"] == "linha-r13"
+        return
+    assert len(avisos) == 1, avisos
+    if onde == "estado":
+        if tipo in ("enorme", "hard_link"):
+            assert "linha-r13" not in st.read_text()  # não mesclado nem regravado
+    else:
+        assert not st.exists()  # sem trava válida, o estado não é criado
+    if hasattr(extra, "close"):
+        extra.close()
+
+
+@pytest.mark.parametrize("tipo", ["fifo", "symlink_fifo", "dev_zero"])
+@pytest.mark.parametrize("onde", ["estado", "trava"])
+def test_discovery_loads_plugin_with_special_state_or_lock(tmp_path, monkeypatch, caplog, onde, tipo):
+    """Laudo 13 (B1): com o estado (ou a trava) como FIFO, symlink para FIFO ou /dev/zero, a descoberta termina em
+    menos de 2 s e as tools raquel_grupos são registradas."""
+    home = tmp_path / "home"
+    (home / "plugins").mkdir(parents=True)
+    plugin, _ = _plugin(tmp_path / "scripts")
+    (home / "plugins/raquel_grupos").symlink_to(plugin)
+    (home / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["raquel-grupos"]}}))
+    (tmp_path / "bundled").mkdir()
+    (home / "state").mkdir()
+    st = home / "state" / "raquel_grupos_procedencia.json"
+    _cria(tipo, st if onde == "estado" else st.with_name(".raquel_grupos_procedencia.lock"), monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: tmp_path / "bundled")
+    pm = PluginManager()
+    with caplog.at_level(logging.INFO, logger="hermes_cli.plugins"):
+        t, dt = _roda(pm.discover_and_load)
+    assert not t.is_alive(), "a descoberta ficou presa"
+    assert dt < 2
+    assert any(lp.enabled and lp.manifest.name == "raquel-grupos" for lp in pm._plugins.values())
+    from tools.registry import registry
+    assert {"raquel_grupos_a", "raquel_grupos_b"} <= {e.name for e in registry.get_all_entries()}
+    assert sum("estado não gravado" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("onde", ["estado", "trava"])
+def test_state_or_lock_of_other_uid_is_skipped(tmp_path, monkeypatch, caplog, onde):
+    """Dono diferente (simulado: o processo finge outro uid). Real com sudo: evidencia/verde13/outro-usuario.txt."""
+    st = _estado(tmp_path, monkeypatch)
+    st.write_text(ALVO)
+    trava = st.with_name(".raquel_grupos_procedencia.lock")
+    trava.touch()
+    uid = os.getuid()
+    monkeypatch.setattr(plugins_mod.os, "getuid", lambda: uid + 1)
+    with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+        plugins_mod._gravar_raquel_grupos_procedencia("linha-r13")
+    assert st.read_text() == ALVO
+    [aviso] = [r.getMessage() for r in caplog.records if "raquel_grupos procedência" in r.getMessage()]
+    assert "de outro usuário" in aviso and "trava" in aviso  # a trava é a primeira validada
+
+
+def test_state_of_other_uid_is_skipped_when_lock_is_fine(tmp_path, monkeypatch, caplog):
+    st = _estado(tmp_path, monkeypatch)
+    st.write_text(ALVO)
+    real = os.fstat
+
+    def fstat(fd):
+        s = real(fd)
+        if s.st_size == len(ALVO):  # só o estado finge outro dono
+            return os.stat_result((s.st_mode, s.st_ino, s.st_dev, s.st_nlink, s.st_uid + 1, *tuple(s)[5:10]))
+        return s
+    monkeypatch.setattr(plugins_mod.os, "fstat", fstat)
+    with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+        plugins_mod._gravar_raquel_grupos_procedencia("linha-r13")
+    assert st.read_text() == ALVO
+    assert "estado de outro usuário" in caplog.text
+
+
+def test_corrupt_state_0666_becomes_0600_and_stays_intact(tmp_path, monkeypatch, caplog):
+    """O1: o estado corrompido não é sobrescrito, mas passa a 0600 pelo descritor já validado."""
+    st = _estado(tmp_path, monkeypatch)
+    st.write_text('{"1":')
+    os.chmod(st, 0o666)
+    with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
+        plugins_mod._gravar_raquel_grupos_procedencia("linha")
+    assert st.read_text() == '{"1":'
+    assert _stat.S_IMODE(st.stat().st_mode) == 0o600
+    assert caplog.text.count("raquel_grupos procedência") == 1
