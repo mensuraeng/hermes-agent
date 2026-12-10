@@ -69,5 +69,6 @@ async def reopen_if_reattached(authority, session_id, ended):
 
 def end_idle_acp_sessions(authority):
     """Gateway shutdown: every ACP session nobody is viewing, attached this run or not."""
-    ids = authority_persistence(authority).bindings.local_session_ids()
+    # Filtered in the store: a full scan read one receipt per cron run and outlasted the shutdown leash.
+    ids = authority_persistence(authority).bindings.local_session_ids(source='acp')
     return sum(end_idle_acp_session(authority, sid) for sid in ids)

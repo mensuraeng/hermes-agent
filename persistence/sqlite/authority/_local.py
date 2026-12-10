@@ -389,12 +389,14 @@ def target_has_history(holder, session_id):
         return not unused_session(conn, session_id)
 
 
-def local_session_ids(holder):
-    """Every id holding a creation receipt, in store order."""
+def local_session_ids(holder, source=None):
+    """Every id holding a creation receipt, in store order; ``source`` filters on the receipt's policy source."""
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:
         return [row[0][len(POLICY_PREFIX):] for row in conn.execute(
-            'SELECT key FROM state_meta WHERE key LIKE ?', (POLICY_PREFIX + '%',))]
+            "SELECT key FROM state_meta WHERE key LIKE ? AND (? IS NULL OR "
+            "(json_valid(value) AND json_extract(value, '$.policy.source') = ?))",
+            (POLICY_PREFIX + '%', source, source))]
 
 
 def local_lineages(holder):

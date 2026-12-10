@@ -86,6 +86,9 @@ def test_marks_ids_and_lineages(backend, scope_a):
     unmarked = store_a.bindings.binding_marks(SessionId("other"), lineage_of=sid)
     assert (unmarked.policy, unmarked.legacy, unmarked.lineage_owner) == (False, False, None)
     assert store_a.bindings.local_session_ids() == [sid]
+    source = store_a.bindings.receipt(sid).policy.get("source")
+    assert store_a.bindings.local_session_ids(source=source) == [sid]
+    assert store_a.bindings.local_session_ids(source="no-such-source") == []
     assert store_a.bindings.list_lineages() == []
     _reset(store_a, epoch, sid, "seg-2", binding)
     lineages = store_a.bindings.list_lineages()

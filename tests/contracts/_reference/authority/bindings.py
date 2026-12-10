@@ -325,8 +325,18 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             raise AuthorityRefusal("storage_unavailable")
         return _to_binding(stored)
 
-    def local_session_ids(self) -> list[SessionId]:
-        return [SessionId(key[len(RECEIPT_PREFIX):]) for key in self._committed()[0] if isinstance(key, str) and key.startswith(RECEIPT_PREFIX)]
+    def local_session_ids(self, source: str | None = None) -> list[SessionId]:
+        def kept(raw: Any) -> bool:
+            if source is None:
+                return True
+            try:
+                receipt = decode(raw)
+            except (TypeError, ValueError):
+                return False
+            policy = receipt.get("policy") if isinstance(receipt, dict) else None
+            return isinstance(policy, dict) and policy.get("source") == source
+        return [SessionId(key[len(RECEIPT_PREFIX):]) for key, raw in self._committed()[0].items()
+                if isinstance(key, str) and key.startswith(RECEIPT_PREFIX) and kept(raw)]
 
     def list_lineages(self) -> list[LocalLineage]:
         found: list[LocalLineage] = []
