@@ -17,14 +17,17 @@ from gateway.inbound_audio_files import file_stt_enabled, guard_audio_files, is_
 logger = logging.getLogger("gateway.run")
 
 
-def _dedupe_audio_paths(audio_paths: list[str]) -> list[str]:
+def _dedupe_audio_paths(audio_paths: list[str], refused_paths: frozenset[str] = frozenset()) -> list[str]:
     """Order-preserving dedupe by path, then by content: one clip can reach a turn through two
     routes (Telegram's current voice + ``reply_to_message.voice``) under two cache paths, and
     each would be transcribed and billed. Only same-size files are hashed; an unreadable path
-    keeps path identity so a failed probe never drops a distinct clip."""
+    keeps path identity so a failed probe never drops a distinct clip. Refusals keep their notes
+    but cannot represent eligible clips with identical bytes (file and voice policies differ)."""
     paths = list(dict.fromkeys(audio_paths))
     by_size: dict[int, list[str]] = {}
     for path in paths:
+        if path in refused_paths:
+            continue
         try:
             by_size.setdefault(os.path.getsize(path), []).append(path)
         except OSError:
@@ -160,7 +163,8 @@ class GatewayInboundTranscriptionMixin:
         failed or STT is disabled) let callers echo them back before the agent loop. ``clip_memo``
         (path → ``_transcribe_one_clip`` result) skips clips an earlier pass already transcribed."""
         from gateway.run import _probe_audio_duration
-        audio_paths = await asyncio.to_thread(_dedupe_audio_paths, audio_paths)
+        refused_paths = frozenset(path for path, (transcript, _) in (clip_memo or {}).items() if transcript is None)
+        audio_paths = await asyncio.to_thread(_dedupe_audio_paths, audio_paths, refused_paths)
         if not stt_enabled_for_turn(self):
             notes = []
             for path in audio_paths:
