@@ -158,6 +158,8 @@ class MessageEvent:
     # The voice model spoke the reply (its own summary): adapters neither read it aloud again
     # (classic auto-TTS would talk over that summary) nor post it unless mirrored.
     voice_reply_consumed: bool = False
+    # Merged turns retain each attachment's origin: file-audio limits must never apply to voice.
+    media_message_types: list[str] = field(default_factory=list)
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -350,6 +352,10 @@ class MessageEvent:
         """Append *other*'s attachments (urls, types and original names) to this event's. Names are
         padded with ``""`` on either side so each stays on its own attachment; events without names
         (native adapters keep the name in the cache path) leave ``media_filenames`` untouched."""
+        if self.media_message_types or other.media_message_types or self.message_type != other.message_type:
+            def origins(msg: "MessageEvent") -> list[str]:
+                return list(msg.media_message_types) or [msg.message_type.value] * len(msg.media_urls)
+            self.media_message_types = origins(self) + origins(other)
         if self.media_filenames or other.media_filenames:
             def pad(msg: "MessageEvent") -> list[str]:
                 return (list(msg.media_filenames) + [""] * len(msg.media_urls))[: len(msg.media_urls)]
@@ -387,6 +393,12 @@ class MessageEvent:
         args = parts[1] if len(parts) > 1 else ""
         # iOS auto-corrects -- to — (em dash) and - to – (en dash)
         return args.replace("\u2014\u2014", "--").replace("\u2014", "--").replace("\u2013", "-")
+
+
+def attachment_message_type(event: MessageEvent, index: int) -> MessageType:
+    """Resolve an attachment's origin after a mixed-message turn was merged."""
+    origins = getattr(event, "media_message_types", ())
+    return MessageType(origins[index]) if index < len(origins) else event.message_type
 
 
 def shared_sender_suffix(event: MessageEvent) -> str:

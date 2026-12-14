@@ -176,9 +176,11 @@ async def test_pending_voice_interrupt_reuses_transcript_and_echo():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [MessageType.VOICE, MessageType.AUDIO, MessageType.DOCUMENT])
 async def test_monitor_to_drain_transcribes_and_echoes_pending_voice_once(
     monkeypatch,
     tmp_path,
+    kind,
 ):
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "off")
     monkeypatch.setenv("HERMES_GATEWAY_NOTIFY_INTERVAL", "0")
@@ -191,7 +193,7 @@ async def test_monitor_to_drain_transcribes_and_echoes_pending_voice_once(
     session_key = "telegram:dm:12345"
     event = MessageEvent(
         text="",
-        message_type=MessageType.VOICE,
+        message_type=kind,
         source=source,
         media_urls=["/tmp/telegram-pending-voice.ogg"],
         media_types=["audio/ogg"],
@@ -204,6 +206,7 @@ async def test_monitor_to_drain_transcribes_and_echoes_pending_voice_once(
     with (
         patch("gateway.run._hermes_home", tmp_path),
         patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "fake"}),
+        patch("speech.transcription.audio._probe_audio_duration", return_value=45),
         patch(
             "speech.transcription.transcriber.transcribe_audio",
             return_value={"success": True, "transcript": "hello once", "provider": "mock"},

@@ -11,6 +11,7 @@ from collections import OrderedDict
 from typing import Optional
 
 from gateway.run_common import _UNSET
+from gateway.inbound_audio_files import file_stt_enabled, guard_audio_files, is_audio_file
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -211,6 +212,7 @@ class GatewayInboundTranscriptionMixin:
         handed = await asyncio.to_thread(take_handed_off_clips, event, audio_paths)  # paid when it arrived busy
         shown = {path for path, (_transcript, was_shown) in handed.items() if was_shown}
         clips: dict = {path: (transcript, transcript_note(transcript, path)) for path, (transcript, _s) in handed.items()}
+        await guard_audio_files(self, event, audio_paths, clips)
         message_text, _ = await self._enrich_message_with_transcription(message_text, audio_paths, clips)
         # ``clips`` holds each clip once, in order (enrichment dedupes repeated paths and bytes).
         _successful_transcripts = [transcript for path, (transcript, _note) in clips.items()
@@ -241,7 +243,7 @@ class GatewayInboundTranscriptionMixin:
         from gateway.run import _event_media_is_stt_input
         return [
             path for i, path in enumerate(getattr(event, "media_urls", None) or [])
-            if _event_media_is_stt_input(event, i)
+            if _event_media_is_stt_input(event, i) or (file_stt_enabled(self) and is_audio_file(event, i))
         ]
 
     async def _transcribe_pending_audio_event_once(
@@ -263,11 +265,13 @@ class GatewayInboundTranscriptionMixin:
             handed = await asyncio.to_thread(take_handed_off_clips, event, audio_paths)
             clip_memo = {path: (tx, transcript_note(tx, path)) for path, (tx, _shown) in handed.items()}
             event._gateway_pending_stt_clips = clip_memo
+        await guard_audio_files(self, event, audio_paths, clip_memo)
         enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths, clip_memo)
         # A voice note merged in during the await dropped a cache that did not exist yet; re-run on
         # the merged media rather than publish a transcript that silently omits the new note.
         while self._pending_event_audio_paths(event) != audio_paths:
             audio_paths = self._pending_event_audio_paths(event)
+            await guard_audio_files(self, event, audio_paths, clip_memo)
             text = user_text if user_text is not None else (getattr(event, "text", "") or "")
             enriched_text, successful_transcripts = await self._enrich_message_with_transcription(
                 text, audio_paths, clip_memo,
