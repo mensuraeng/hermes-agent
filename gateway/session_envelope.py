@@ -34,7 +34,7 @@ _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'what
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
                                    'reaction', 'poll', 'pollUpdate'})
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
-_MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames')
+_MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames', 'media_message_types')
 
 
 def _native_metadata(event):
@@ -84,7 +84,7 @@ def _drop_remote_media(event):
         return [values[index] for index in kept] if values else values
     return replace(event, text='\n'.join(filter(None, [event.text, *notes])), media_urls=keep(urls),
                    media_types=keep(types), media_text_inlined=keep(event.media_text_inlined),
-                   media_filenames=keep(event.media_filenames))
+                   media_filenames=keep(event.media_filenames), media_message_types=keep(event.media_message_types))
 
 
 def _refuse(event, reason, clause):
@@ -113,6 +113,17 @@ def _media_clause(event):
         return 'media_filenames'
     if len(names) not in (0, len(urls)):
         return 'media_filenames_length'
+    return _media_origin_clause(event)
+
+
+def _media_origin_clause(event):
+    origins = event.media_message_types
+    if not isinstance(origins, list) or not all(
+        isinstance(item, str) and item in {kind.value for kind in MessageType} for item in origins
+    ):
+        return 'media_message_types'
+    if len(origins) not in (0, len(event.media_urls)):
+        return 'media_message_types_length'
     return None
 
 
@@ -267,6 +278,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
                                  media_text_inlined=list(event.media_text_inlined))
         if any(event.media_filenames):  # absent when unnamed: older admissions keep their fingerprint
             envelope['event']['media_filenames'] = list(event.media_filenames)
+        if event.media_message_types:
+            envelope['event']['media_message_types'] = list(event.media_message_types)
     # Keep the private dispatch key so previously committed text-only rows recover
     # under the same authority; optional media/context fields extend that envelope.
     payload = {'text': event.text, 'native_text_v1': envelope}

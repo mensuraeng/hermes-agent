@@ -521,6 +521,75 @@ Voice messages you send on Telegram are automatically transcribed by Hermes's co
 - `groq` uses Groq Whisper and requires `GROQ_API_KEY`
 - `openai` uses OpenAI Whisper and requires `VOICE_TOOLS_OPENAI_KEY`
 
+Audio file attachments (`message.audio`) and documents with an `audio/*` MIME type, including
+M4A, use that same STT provider by default. File audio must have a verifiable duration of at most
+15 minutes (900 seconds). Hermes checks the downloaded file with `ffprobe` before transcription;
+longer files, unreadable files, and files whose duration cannot be verified remain attachments
+with an explanatory note asking for a readable or shorter clip. This file limit does not change
+voice-note handling.
+
+#### Rolling back the audio-file change
+
+Do not revert to a reader predating `media_message_types` while native admissions remain
+unfinished. Its `native_text_v1` reader cannot restore the new envelopes, including mixed
+VOICE/file inputs. Removing the origin field is unsafe: these inputs have different STT rules.
+The supported rollback is **drain with the new reader, then revert**, without rewriting envelopes.
+
+1. Under your authorized maintenance process, inventory **every profile served by the process**
+   and its `state.db`, and quiesce all ingress/producers, including in-memory adapter queues.
+   Keep the candidate code available. A global drain switch alone does not prove that existing
+   work has executed; it may park queued work. Do not start the old reader yet.
+2. Before draining, take a consistent candidate-only backup of every profile's database and
+   retained media while writers and admission execution are paused and ingress is quiesced.
+   Use SQLite's backup API (or your established consistent snapshot process), not a live copy
+   of `state.db` without its WAL. Keep the media tree at the matching snapshot: normal completion
+   releases native input media. Restore a pre-drain backup only with the candidate reader, under
+   the normal recovery process; it still contains pending work and must never be fed to the old
+   reader or replayed alongside the live instance.
+3. Finish pending admissions with the candidate reader through the normal admission lifecycle.
+   Preserve origins and retained media. Resolve `started`, `unknown`, and deferred steering work
+   using the normal operator reconciliation process; never force a terminal status, delete rows,
+   strip metadata, or resubmit inputs to get a clear check. If work cannot finish safely, stop the
+   rollback and retain the candidate. File-STT opt-out retains the new reader and is a separate
+   operational choice, not a code rollback.
+4. After all adapter queues, turns and tasks have settled, stop the candidate under that same
+   authorized process and establish exclusive ownership of the stopped state. Back up every
+   profile's complete state (including SQLite sidecars and retained media) with the original
+   envelopes intact. Keep that backup for recovery/forensics with the candidate reader.
+5. Against the stopped state, run from this candidate checkout, with explicit paths for **all**
+   inventoried profiles:
+
+   ```sh
+   just telegram-audio-rollback-check /path/profile-one/state.db /path/profile-two/state.db
+   ```
+
+   The check opens SQLite read-only, prints counts without message contents, and changes no
+   admission data. Exit 1 blocks rollback for `queued`, `started`, `unknown`, or terminal
+   `steering` admissions; exit 2 blocks on unreadable/missing ledgers, schema or status errors.
+   Exit 0 means only `ledger_clear`: it cannot establish ingress quiescence, completeness of
+   your profile inventory, absence of in-memory work, backups, or permission to restart.
+6. Only after all prerequisites and the offline check succeed, prepare the code revert in an
+   isolated development checkout, validate it, and use your authorized release process. Preserve
+   completed historical envelopes and the pre-drain media backup; use the candidate reader to inspect those envelopes,
+   since the old reader still cannot deserialize them. If any work appears before handover,
+   abort the rollback and reconcile it with the candidate reader before repeating this procedure.
+
+The synthetic `test_telegram_audio_rollback.py` exercises real durable admission, restoration,
+candidate-side execution, and completion for mixed AUDIO/VOICE and DOCUMENT/VOICE inputs.
+It verifies the gate blocks before execution, clears afterward, and preserves payload origins and
+backed-up media even after adapter cache files are removed and completion releases native files.
+It also verifies that the pre-drain backup remains blocked and that its bytes can be restored for
+candidate-side inspection without replaying the completed admission. No automatic migration or direct
+rollback with pending work is supported.
+
+To keep audio files as attachments while still transcribing voice notes:
+
+```yaml
+stt:
+  enabled: true
+  transcribe_audio_files: false  # default: true; Telegram audio files only
+```
+
 #### Skipping STT: pass the raw audio file to the agent
 
 If you'd rather have the **agent itself** handle audio — for diarization, a custom transcription tool, or just archiving the recording — set `stt.enabled: false` in `~/.hermes/config.yaml`:

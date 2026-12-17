@@ -11,19 +11,23 @@ from collections import OrderedDict
 from typing import Optional
 
 from gateway.run_common import _UNSET
+from gateway.inbound_audio_files import file_stt_enabled, guard_audio_files, is_audio_file
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
 
-def _dedupe_audio_paths(audio_paths: list[str]) -> list[str]:
+def _dedupe_audio_paths(audio_paths: list[str], refused_paths: frozenset[str] = frozenset()) -> list[str]:
     """Order-preserving dedupe by path, then by content: one clip can reach a turn through two
     routes (Telegram's current voice + ``reply_to_message.voice``) under two cache paths, and
     each would be transcribed and billed. Only same-size files are hashed; an unreadable path
-    keeps path identity so a failed probe never drops a distinct clip."""
+    keeps path identity so a failed probe never drops a distinct clip. Refusals keep their notes
+    but cannot represent eligible clips with identical bytes (file and voice policies differ)."""
     paths = list(dict.fromkeys(audio_paths))
     by_size: dict[int, list[str]] = {}
     for path in paths:
+        if path in refused_paths:
+            continue
         try:
             by_size.setdefault(os.path.getsize(path), []).append(path)
         except OSError:
@@ -159,7 +163,8 @@ class GatewayInboundTranscriptionMixin:
         failed or STT is disabled) let callers echo them back before the agent loop. ``clip_memo``
         (path → ``_transcribe_one_clip`` result) skips clips an earlier pass already transcribed."""
         from gateway.run import _probe_audio_duration
-        audio_paths = await asyncio.to_thread(_dedupe_audio_paths, audio_paths)
+        refused_paths = frozenset(path for path, (transcript, _) in (clip_memo or {}).items() if transcript is None)
+        audio_paths = await asyncio.to_thread(_dedupe_audio_paths, audio_paths, refused_paths)
         if not stt_enabled_for_turn(self):
             notes = []
             for path in audio_paths:
@@ -211,6 +216,7 @@ class GatewayInboundTranscriptionMixin:
         handed = await asyncio.to_thread(take_handed_off_clips, event, audio_paths)  # paid when it arrived busy
         shown = {path for path, (_transcript, was_shown) in handed.items() if was_shown}
         clips: dict = {path: (transcript, transcript_note(transcript, path)) for path, (transcript, _s) in handed.items()}
+        await guard_audio_files(self, event, audio_paths, clips)
         message_text, _ = await self._enrich_message_with_transcription(message_text, audio_paths, clips)
         # ``clips`` holds each clip once, in order (enrichment dedupes repeated paths and bytes).
         _successful_transcripts = [transcript for path, (transcript, _note) in clips.items()
@@ -241,7 +247,7 @@ class GatewayInboundTranscriptionMixin:
         from gateway.run import _event_media_is_stt_input
         return [
             path for i, path in enumerate(getattr(event, "media_urls", None) or [])
-            if _event_media_is_stt_input(event, i)
+            if _event_media_is_stt_input(event, i) or (file_stt_enabled(self) and is_audio_file(event, i))
         ]
 
     async def _transcribe_pending_audio_event_once(
@@ -263,11 +269,13 @@ class GatewayInboundTranscriptionMixin:
             handed = await asyncio.to_thread(take_handed_off_clips, event, audio_paths)
             clip_memo = {path: (tx, transcript_note(tx, path)) for path, (tx, _shown) in handed.items()}
             event._gateway_pending_stt_clips = clip_memo
+        await guard_audio_files(self, event, audio_paths, clip_memo)
         enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths, clip_memo)
         # A voice note merged in during the await dropped a cache that did not exist yet; re-run on
         # the merged media rather than publish a transcript that silently omits the new note.
         while self._pending_event_audio_paths(event) != audio_paths:
             audio_paths = self._pending_event_audio_paths(event)
+            await guard_audio_files(self, event, audio_paths, clip_memo)
             text = user_text if user_text is not None else (getattr(event, "text", "") or "")
             enriched_text, successful_transcripts = await self._enrich_message_with_transcription(
                 text, audio_paths, clip_memo,
