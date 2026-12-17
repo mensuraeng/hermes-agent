@@ -1134,7 +1134,6 @@ DEFAULT_CONFIG = {
             # optional "base_url" key overrides DEEPINFRA_BASE_URL for TTS only
         },
     },
-
     "stt": {
         "enabled": True,
         "transcribe_audio_files": True,  # Telegram files, verified duration <= 15 minutes
