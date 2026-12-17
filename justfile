@@ -1,6 +1,12 @@
 set default-list
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Offline ledger gate; first follow the Telegram guide's drain and quiescence procedure
+[group('gateway')]
+[positional-arguments]
+telegram-audio-rollback-check +databases:
+    scripts/hermes-python scripts/telegram_audio_rollback_check.py "$@"
+
 # Provision the PM tools, Python runtime and test environment
 [group('setup')]
 [unix]

@@ -17,6 +17,7 @@ from gateway.session import SessionSource, build_session_key
 def _make_runner(modes) -> GatewayRunner:
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="fake")})
+    runner.config.stt_transcribe_audio_files = False
     runner.adapters = {}
     runner._model = "gpt-6.3-astra"
     runner._base_url = None

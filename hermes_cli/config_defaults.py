@@ -1132,8 +1132,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "stt": {
         "enabled": True,
-        # Echo the raw transcript of gateway voice messages back as a 🎙️ message.
-        "echo_transcripts": True,
+        "transcribe_audio_files": True,  # Telegram audio files, verified duration <= 15 minutes
+        "echo_transcripts": True,  # Echo raw gateway STT transcripts back as a 🎙️ message.
         # No seeded "provider" (stored = explicit pick; unset = Nous if signed in, else local): local | groq |
         # openai | mistral | elevenlabs | deepinfra | xai | gemini. Global language hint unless a per-provider one
         # overrides it; "en" because Whisper auto-detect misreads short clips; "" = auto; "es", ...
