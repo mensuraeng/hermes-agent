@@ -1,6 +1,7 @@
 """Telegram file audio shares voice STT, with a pre-transcription duration budget."""
 
 import asyncio
+import logging
 import subprocess
 import wave
 from unittest.mock import patch
@@ -48,7 +49,8 @@ def _wav(tmp_path, seconds):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", [MessageType.AUDIO, MessageType.DOCUMENT])
-async def test_m4a_file_reaches_agent_input_as_transcript(tmp_path, kind):
+async def test_m4a_file_reaches_agent_input_as_transcript(tmp_path, kind, caplog):
+    caplog.set_level(logging.DEBUG)
     event = _event(tmp_path / "synthetic.m4a", kind)
     runner = _runner()
     with patch("speech.transcription.audio._probe_audio_duration", return_value=45), patch(
@@ -58,8 +60,36 @@ async def test_m4a_file_reaches_agent_input_as_transcript(tmp_path, kind):
         text = await runner._prepare_inbound_message_text(event=event, source=event.source, history=[])
     stt.assert_called_once_with(event.media_urls[0], None, "gateway")
     assert '"synthetic spoken words"' in text
+    assert "synthetic spoken words" not in caplog.text
     assert "Please summarize" in text
     assert "synthetic.m4a" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [MessageType.AUDIO, MessageType.DOCUMENT])
+@pytest.mark.parametrize("failure", ["unsuccessful", "exception"])
+async def test_file_stt_failure_keeps_attachment_and_next_turn(tmp_path, kind, failure, caplog):
+    caplog.set_level(logging.DEBUG)
+    runner = _runner()
+    first = _event(tmp_path / "failed.m4a", kind)
+    following = _event(tmp_path / "following.m4a", kind)
+    rejected = {"success": False, "error": "control failure"}
+    outcome = rejected if failure == "unsuccessful" else RuntimeError("control failure")
+    transcript = "control transcript privacy canary"
+    with patch("speech.transcription.audio._probe_audio_duration", return_value=45), patch(
+        "speech.transcription.transcriber.transcribe_audio",
+        side_effect=[outcome, {"success": True, "transcript": transcript, "provider": "local"}],
+    ) as stt, patch(
+        "speech.transcription.transcriber.transcribe_audio_local_fallback", return_value=rejected,
+    ) as fallback:
+        text = await runner._prepare_inbound_message_text(event=first, source=first.source, history=[])
+        assert "could not be transcribed automatically" in text
+        assert "failed.m4a" in text and "Please summarize" in text
+        text = await runner._prepare_inbound_message_text(event=following, source=following.source, history=[])
+    assert transcript in text and "following.m4a" in text
+    assert stt.call_count == 2
+    assert fallback.call_count == int(failure == "unsuccessful")
+    assert transcript not in caplog.text
 
 
 @pytest.mark.asyncio

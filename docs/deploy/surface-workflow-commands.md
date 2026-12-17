@@ -88,7 +88,9 @@ A lane upgrade acima usa o procedimento específico de seu workflow; não aplica
 `uv sync` ao ambiente de runtime Hermes. A suíte verde anterior no PR original
 não valida este porte. CI remoto cancelado por cobrança não foi descrito como verde.
 
-Comando do módulo executado no Mac e a repetir no SHA final com extra `messaging`:
+Comando ampliado após a revisão, executado no Mac e a repetir no SHA final com
+extra `messaging`: 76 verificações do módulo (72 originais mais quatro de falha),
+35 de wake word e duas de documentação, total 113.
 
 ```bash
 HERMES_TEST_WORKERS=2 HERMES_TEST_FILE_TIMEOUT=180 scripts/run_tests.sh \
@@ -96,5 +98,7 @@ HERMES_TEST_WORKERS=2 HERMES_TEST_FILE_TIMEOUT=180 scripts/run_tests.sh \
   tests/gateway/test_telegram_audio_refusal_dedup.py \
   tests/gateway/test_telegram_audio_rollback.py \
   tests/gateway/test_telegram_audio_vs_voice.py \
-  tests/gateway/test_telegram_voice_v0_regressions.py
+  tests/gateway/test_telegram_voice_v0_regressions.py \
+  tests/gateway/test_spoken_wake_word_gate.py \
+  tests/ci/test_docs_drift.py
 ```

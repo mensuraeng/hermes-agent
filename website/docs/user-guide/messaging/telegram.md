@@ -517,6 +517,10 @@ A static sticker reaches the agent as a short text note: its emoji, its pack nam
 
 Voice messages you send on Telegram are automatically transcribed by Hermes's configured STT provider and injected as text into the conversation.
 
+- `local` uses `faster-whisper` on the machine running Hermes — no API key required
+- `groq` uses Groq Whisper and requires `GROQ_API_KEY`
+- `openai` uses OpenAI Whisper and requires `VOICE_TOOLS_OPENAI_KEY`
+
 Audio file attachments (`message.audio`) and documents with an `audio/*` MIME type, including
 M4A, use that same STT provider by default. File audio must have a verifiable duration of at most
 15 minutes (900 seconds). Hermes checks the downloaded file with `ffprobe` before transcription;
@@ -585,10 +589,6 @@ stt:
   enabled: true
   transcribe_audio_files: false  # default: true; Telegram audio files only
 ```
-
-- `local` uses `faster-whisper` on the machine running Hermes — no API key required
-- `groq` uses Groq Whisper and requires `GROQ_API_KEY`
-- `openai` uses OpenAI Whisper and requires `VOICE_TOOLS_OPENAI_KEY`
 
 #### Skipping STT: pass the raw audio file to the agent
 

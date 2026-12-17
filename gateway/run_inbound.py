@@ -1519,8 +1519,9 @@ class GatewayInboundMixin(
             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
         return message_text
 
+    @staticmethod
     def _classify_inbound_media(
-        self, event: MessageEvent, pending_stt_prepared: bool
+        event: MessageEvent, pending_stt_prepared: bool, runner=None
     ) -> tuple[list, list, list, list]:
         """Split ``event.media_urls`` into (image, STT-voice, audio-file, video) paths. Per-attachment
         MIME wins over the message-level type (a document sent alongside an image must not be routed
@@ -1531,7 +1532,7 @@ class GatewayInboundMixin(
             mtype = event.media_types[i] if i < len(event.media_types) else ""
             if _event_media_is_image(event, i):
                 image_paths.append(path)
-            file_stt = file_stt_enabled(self) and is_audio_file(event, i)
+            file_stt = file_stt_enabled(runner) and is_audio_file(event, i)
             if _event_media_is_audio(event, i) or file_stt:
                 if file_stt or _event_media_is_stt_input(event, i):
                     if not pending_stt_prepared:
@@ -1799,7 +1800,7 @@ class GatewayInboundMixin(
         self._consume_pending_native_image_paths(session_key)
 
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
-        image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
+        image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared, runner=self)
         if image_paths:
             message_text = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
         if audio_paths:
