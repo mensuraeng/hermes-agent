@@ -158,8 +158,15 @@ def transcript_note(transcript: str, path: str) -> str:
 class GatewayInboundTranscriptionMixin:
     """STT enrichment and the once-only echo of pending voice transcripts."""
 
+    async def _enrich_event_audio(self, event, text, paths, memo):
+        files = await guard_audio_files(self, event, paths, memo)
+        if not files:
+            return await self._enrich_message_with_transcription(text, paths, memo)
+        return await self._enrich_message_with_transcription(text, paths, memo, event=event, files=files)
+
     async def _enrich_message_with_transcription(
-        self, user_text: str, audio_paths: list[str], clip_memo: Optional[dict] = None, *, event=None
+        self, user_text: str, audio_paths: list[str], clip_memo: Optional[dict] = None,
+        *, event=None, files=(),
     ) -> tuple[str, list[str]]:
         """Transcribe voice clips with the configured STT provider and prepend the transcripts →
         ``(enriched_text, successful_transcripts)``; the transcripts (input order; empty if every clip
@@ -183,15 +190,10 @@ class GatewayInboundTranscriptionMixin:
             )
         except ModuleNotFoundError as e:
             _log_failure(e)
-            if event is not None and file_stt_enabled(self) and any(
-                is_audio_file(event, i) for i in range(len(event.media_urls or []))
-            ):
+            if files:
                 await self._notify_file_failure(event)
             return self._prepend_media_prefix("[voice message could not be transcribed]", user_text), []
 
-        files = {path for i, path in enumerate(event.media_urls or []) if is_audio_file(event, i)} if (
-            event is not None and file_stt_enabled(self)
-        ) else set()
         enriched_parts = []
         successful_transcripts: list[str] = []
         for path in audio_paths:
@@ -268,8 +270,7 @@ class GatewayInboundTranscriptionMixin:
         handed = await asyncio.to_thread(take_handed_off_clips, event, audio_paths)  # paid when it arrived busy
         shown = {path for path, (_transcript, was_shown) in handed.items() if was_shown}
         clips: dict = {path: (transcript, transcript_note(transcript, path)) for path, (transcript, _s) in handed.items()}
-        await guard_audio_files(self, event, audio_paths, clips)
-        message_text, _ = await self._enrich_message_with_transcription(message_text, audio_paths, clips, event=event)
+        message_text, _ = await self._enrich_event_audio(event, message_text, audio_paths, clips)
         # ``clips`` holds each clip once, in order (enrichment dedupes repeated paths and bytes).
         _successful_transcripts = [transcript for path, (transcript, _note) in clips.items()
                                    if transcript is not None and path not in shown]
@@ -320,17 +321,13 @@ class GatewayInboundTranscriptionMixin:
             handed = await asyncio.to_thread(take_handed_off_clips, event, audio_paths)
             clip_memo = {path: (tx, transcript_note(tx, path)) for path, (tx, _shown) in handed.items()}
             event._gateway_pending_stt_clips = clip_memo
-        await guard_audio_files(self, event, audio_paths, clip_memo)
-        enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths, clip_memo, event=event)
+        enriched_text, successful_transcripts = await self._enrich_event_audio(event, text, audio_paths, clip_memo)
         # A voice note merged in during the await dropped a cache that did not exist yet; re-run on
         # the merged media rather than publish a transcript that silently omits the new note.
         while self._pending_event_audio_paths(event) != audio_paths:
             audio_paths = self._pending_event_audio_paths(event)
-            await guard_audio_files(self, event, audio_paths, clip_memo)
             text = user_text if user_text is not None else (getattr(event, "text", "") or "")
-            enriched_text, successful_transcripts = await self._enrich_message_with_transcription(
-                text, audio_paths, clip_memo, event=event,
-            )
+            enriched_text, successful_transcripts = await self._enrich_event_audio(event, text, audio_paths, clip_memo)
         event._gateway_pending_stt_text = enriched_text
         event._gateway_pending_stt_transcripts = list(successful_transcripts)
         return enriched_text, successful_transcripts

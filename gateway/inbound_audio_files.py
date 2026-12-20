@@ -26,14 +26,14 @@ def file_stt_enabled(runner) -> bool:
     return getattr(config, "stt_enabled", True) and getattr(config, "stt_transcribe_audio_files", False)
 
 
-async def guard_audio_files(runner, event, paths: list[str], memo: dict) -> None:
+async def guard_audio_files(runner, event, paths: list[str], memo: dict) -> set[str]:
     """Seed refusals before shared STT can consume a clip, including pending-turn handoffs.
 
     Probe the cached bytes rather than trusting Telegram's optional duration metadata. An unknown
     duration cannot establish the 15-minute budget, so it stays an attachment without STT.
     """
     if not file_stt_enabled(runner):
-        return
+        return set()
     files = {path for i, path in enumerate(event.media_urls or []) if is_audio_file(event, i)}
     for path in paths:
         if path not in files or path in memo:
@@ -47,3 +47,4 @@ async def guard_audio_files(runner, event, paths: list[str], memo: dict) -> None
             continue
         agent_path = runner._agent_audio_path(path)
         memo[path] = (None, f"[Audio file not transcribed: {reason}.]\n[User sent audio: {agent_path}]")
+    return files
