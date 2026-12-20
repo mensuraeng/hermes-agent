@@ -7,11 +7,14 @@ import hashlib
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from typing import Optional
+from uuid import uuid4
 
 from gateway.run_common import _UNSET
 from gateway.inbound_audio_files import file_stt_enabled, guard_audio_files, is_audio_file
+from speech.transcription.deadline import call_provider, deadline
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -156,7 +159,7 @@ class GatewayInboundTranscriptionMixin:
     """STT enrichment and the once-only echo of pending voice transcripts."""
 
     async def _enrich_message_with_transcription(
-        self, user_text: str, audio_paths: list[str], clip_memo: Optional[dict] = None
+        self, user_text: str, audio_paths: list[str], clip_memo: Optional[dict] = None, *, event=None
     ) -> tuple[str, list[str]]:
         """Transcribe voice clips with the configured STT provider and prepend the transcripts →
         ``(enriched_text, successful_transcripts)``; the transcripts (input order; empty if every clip
@@ -179,9 +182,16 @@ class GatewayInboundTranscriptionMixin:
                 transcribe_audio, transcribe_audio_local_fallback
             )
         except ModuleNotFoundError as e:
-            logger.error("Transcription module unavailable: %s", e)
+            _log_failure(e)
+            if event is not None and file_stt_enabled(self) and any(
+                is_audio_file(event, i) for i in range(len(event.media_urls or []))
+            ):
+                await self._notify_file_failure(event)
             return self._prepend_media_prefix("[voice message could not be transcribed]", user_text), []
 
+        files = {path for i, path in enumerate(event.media_urls or []) if is_audio_file(event, i)} if (
+            event is not None and file_stt_enabled(self)
+        ) else set()
         enriched_parts = []
         successful_transcripts: list[str] = []
         for path in audio_paths:
@@ -190,6 +200,12 @@ class GatewayInboundTranscriptionMixin:
                     transcript, note = clip_memo[path]
                 elif transcript := await asyncio.to_thread(_take_gate_transcript, path):
                     note = transcript_note(transcript, path)
+                    if clip_memo is not None:
+                        clip_memo[path] = (transcript, note)
+                elif path in files:
+                    transcript, note = await self._transcribe_file(
+                        event, path, transcribe_audio, transcribe_audio_local_fallback,
+                    )
                     if clip_memo is not None:
                         clip_memo[path] = (transcript, note)
                 else:
@@ -203,12 +219,48 @@ class GatewayInboundTranscriptionMixin:
                     successful_transcripts.append(transcript)
                 enriched_parts.append(note)
             except Exception as e:
-                logger.error("Transcription error: %s", e)
+                _log_failure(e)
                 enriched_parts.append(self._untranscribed_audio_note(path))
 
         if enriched_parts:
             user_text = self._prepend_media_prefix("\n\n".join(enriched_parts), user_text)
         return user_text, successful_transcripts
+
+    async def _transcribe_file(self, event, path, primary, fallback):
+        seconds = self.config.stt_audio_file_timeout_seconds
+        token = deadline.set(time.monotonic() + seconds)
+        try:
+            async with asyncio.timeout(seconds):
+                result = await self._transcribe_one_clip(path, primary, fallback)
+        except Exception as exc:
+            _log_failure(exc)
+            result = None, self._untranscribed_audio_note(path)
+        finally:
+            deadline.reset(token)
+        if result[0] is None:
+            await self._notify_file_failure(event)
+        return result
+
+    async def _notify_file_failure(self, event):
+        from gateway.bot_peer_notices import automatic_notices_allowed
+        source = event.source
+        if not automatic_notices_allowed(source):
+            return
+        try:
+            adapter = self._delivery_adapter_for(source)
+            if adapter is None:
+                logger.warning("STT notice unavailable id=%s", uuid4().hex)
+                return
+            metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
+            async with asyncio.timeout(5):
+                delivery = await adapter.send(
+                    source.chat_id, "Não foi possível transcrever o áudio. Reenvie o arquivo ou envie o texto.",
+                    metadata=metadata,
+                )
+            if getattr(delivery, "success", True) is False:
+                logger.warning("STT notice rejected id=%s", uuid4().hex)
+        except Exception as exc:
+            _log_failure(exc)
 
     async def _enrich_inbound_voice(
         self, event, source, message_text: str, audio_paths: list[str]
@@ -217,13 +269,12 @@ class GatewayInboundTranscriptionMixin:
         shown = {path for path, (_transcript, was_shown) in handed.items() if was_shown}
         clips: dict = {path: (transcript, transcript_note(transcript, path)) for path, (transcript, _s) in handed.items()}
         await guard_audio_files(self, event, audio_paths, clips)
-        message_text, _ = await self._enrich_message_with_transcription(message_text, audio_paths, clips)
+        message_text, _ = await self._enrich_message_with_transcription(message_text, audio_paths, clips, event=event)
         # ``clips`` holds each clip once, in order (enrichment dedupes repeated paths and bytes).
         _successful_transcripts = [transcript for path, (transcript, _note) in clips.items()
                                    if transcript is not None and path not in shown]
         # Echo each successful transcript back immediately when configured so users can verify STT
-        # quality in real time. On transcription failure do NOT send a hardcoded notice: that
-        # bypassed the LLM and produced two replies; enrichment leaves one neutral marker instead.
+        # quality in real time. Only opted-in files receive a direct failure notice.
         if _successful_transcripts and self._should_echo_stt_transcripts():
             _echo_adapter = self._delivery_adapter_for(source)
             if _echo_adapter:
@@ -270,7 +321,7 @@ class GatewayInboundTranscriptionMixin:
             clip_memo = {path: (tx, transcript_note(tx, path)) for path, (tx, _shown) in handed.items()}
             event._gateway_pending_stt_clips = clip_memo
         await guard_audio_files(self, event, audio_paths, clip_memo)
-        enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths, clip_memo)
+        enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths, clip_memo, event=event)
         # A voice note merged in during the await dropped a cache that did not exist yet; re-run on
         # the merged media rather than publish a transcript that silently omits the new note.
         while self._pending_event_audio_paths(event) != audio_paths:
@@ -278,7 +329,7 @@ class GatewayInboundTranscriptionMixin:
             await guard_audio_files(self, event, audio_paths, clip_memo)
             text = user_text if user_text is not None else (getattr(event, "text", "") or "")
             enriched_text, successful_transcripts = await self._enrich_message_with_transcription(
-                text, audio_paths, clip_memo,
+                text, audio_paths, clip_memo, event=event,
             )
         event._gateway_pending_stt_text = enriched_text
         event._gateway_pending_stt_transcripts = list(successful_transcripts)
@@ -326,7 +377,7 @@ class GatewayInboundTranscriptionMixin:
             )
             return enriched_text or text, transcripts
         except Exception as trans_exc:
-            logger.warning("%s transcription failed: %s", log_context, trans_exc)
+            _log_failure(trans_exc)
             return text, []
 
     _EMPTY_TEXT_PLACEHOLDER = "(The user sent a message with no text content)"
@@ -353,19 +404,26 @@ class GatewayInboundTranscriptionMixin:
         return await transcribe_one_clip(path, transcribe_audio, transcribe_audio_local_fallback)
 
 
+def _log_failure(exc: Exception | None = None, code=None) -> None:
+    # Error envelopes and exception messages can contain both provider output streams.
+    kind = type(exc).__name__ if exc is not None else "ProviderError"
+    code = getattr(exc, "returncode", code)
+    logger.warning("STT id=%s error=%s exit=%s", uuid4().hex, kind, code if type(code) is int else None)
+
+
 async def transcribe_one_clip(path: str, transcribe_audio=None, transcribe_audio_local_fallback=None) -> tuple[Optional[str], str]:
     """``(transcript_or_None, note)`` for one clip via configured STT with local fallback. Also the
     adapters' group mention gate (``gateway.platforms.helpers.spoken_mention_clips``)."""
     if transcribe_audio is None:
         from speech.transcription.transcriber import transcribe_audio, transcribe_audio_local_fallback
-    result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
+    result = await call_provider(transcribe_audio, path, None, "gateway")
     if not result.get("success"):
-        fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
+        fallback = await call_provider(transcribe_audio_local_fallback, path)
         if fallback.get("success"):
-            logger.info("Configured STT failed for %s; recovered with local STT", path)
+            logger.info("Configured STT recovered with local STT")
             result = fallback
     if not result["success"]:
-        logger.info("Voice transcription failed for %s: %s", path, result.get("error", "unknown error"))
+        _log_failure(code=result.get("returncode"))
         return None, GatewayInboundTranscriptionMixin._untranscribed_audio_note(path)
     transcript = result["transcript"]
     # STT may return success=True with an empty/whitespace transcript (silence, cut-off);

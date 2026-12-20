@@ -1,5 +1,5 @@
 """
-Legacy file-only opt-out for #24870; Telegram defaults now support file STT.
+Legacy attachment routing for #24870 remains the default until file STT is enabled.
 
 Telegram distinguishes three kinds of audio payloads:
   - message.voice  → Opus/OGG voice message  → STT pipeline

@@ -1,6 +1,7 @@
 """Speech-to-text for voice notes, voice mode, wake word and the desktop app.
 
 - ``transcriber``: provider resolution and dispatch; ``transcribe_audio``.
+- ``deadline``: inbound file time budget and bounded synchronous provider calls.
 - ``settings``: constants, result envelopes and config readers shared by the STT modules.
 - ``audio``: audio preparation (ffmpeg, silk, CAF, silence trim).
 - ``chunking``: splits cloud input over a provider's upload cap.

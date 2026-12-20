@@ -1591,12 +1591,12 @@ class GatewayInboundMixin(
                 result = await adapter.send(
                     source.chat_id, t("gateway.voice.transcript_echo_short", text=tx), metadata=metadata)
             except Exception as echo_exc:
-                logger.debug("%s echo failed (non-fatal): %s", log_context, echo_exc)
+                logger.debug("%s echo failed (non-fatal): %s", log_context, type(echo_exc).__name__)
                 continue
             if getattr(result, "success", False):
                 accepted += 1
             else:
-                logger.debug("%s echo refused: %s", log_context, getattr(result, "error", None))
+                logger.debug("%s echo refused", log_context)
         return accepted
 
     @staticmethod

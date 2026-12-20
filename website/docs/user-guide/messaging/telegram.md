@@ -522,7 +522,7 @@ Voice messages you send on Telegram are automatically transcribed by Hermes's co
 - `openai` uses OpenAI Whisper and requires `VOICE_TOOLS_OPENAI_KEY`
 
 Audio file attachments (`message.audio`) and documents with an `audio/*` MIME type, including
-M4A, use that same STT provider by default. File audio must have a verifiable duration of at most
+M4A, remain attachments by default. Enable file transcription to use the voice STT provider. File audio must have a verifiable duration of at most
 15 minutes (900 seconds). Hermes checks the downloaded file with `ffprobe` before transcription;
 longer files, unreadable files, and files whose duration cannot be verified remain attachments
 with an explanatory note asking for a readable or shorter clip. This file limit does not change
@@ -582,12 +582,13 @@ It also verifies that the pre-drain backup remains blocked and that its bytes ca
 candidate-side inspection without replaying the completed admission. No automatic migration or direct
 rollback with pending work is supported.
 
-To keep audio files as attachments while still transcribing voice notes:
+To opt into file transcription, set both switches below. The timeout covers the primary and local fallback together per file. If transcription fails, Telegram receives a direct notice and the attachment remains available.
 
 ```yaml
 stt:
   enabled: true
-  transcribe_audio_files: false  # default: true; Telegram audio files only
+  transcribe_audio_files: true  # default false, Telegram audio files only
+  audio_file_timeout_seconds: 120  # positive seconds, default 120
 ```
 
 #### Skipping STT: pass the raw audio file to the agent

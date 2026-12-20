@@ -17,7 +17,11 @@ BASE=f00d0df125db6873dd3fc11807d06f2e1e1cb2c2
 [ "${#SERVICES[@]}" -gt 0 ]
 LEDGERS=()
 for home in "${PROFILE_HOMES[@]}"; do LEDGERS+=("$home/state.db"); done
-"$PYTHON" - "$INSTALL" "$(command -v hermes)" <<'PY'
+HERMES_BIN=$(command -v hermes) || {
+  echo "ABORTAR: executável hermes não encontrado no PATH" >&2
+  exit 1
+}
+"$PYTHON" - "$INSTALL" "$HERMES_BIN" <<'PY'
 from pathlib import Path
 import sys
 root, executable = (Path(value).resolve(strict=True) for value in sys.argv[1:])

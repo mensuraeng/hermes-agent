@@ -40,7 +40,7 @@ def prepare_checkout(source, checkout, candidate):
     objects = run("git", "rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=source)
     (checkout / ".git/objects/info/alternates").write_text(objects + "\n", encoding="utf-8")
     paths = run("git", "diff", "--name-only", BASELINE, candidate, cwd=source).splitlines()
-    runtime = [f"/{path}" for path in paths if path.startswith(("gateway/", "hermes_cli/", "scripts/"))]
+    runtime = [f"/{path}" for path in paths if path.startswith(("gateway/", "hermes_cli/", "scripts/", "speech/"))]
     if not runtime:
         raise RuntimeError("No runtime paths selected")
     (checkout / ".git/info/sparse-checkout").write_text("\n".join(runtime) + "\n", encoding="utf-8")

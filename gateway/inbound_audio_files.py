@@ -23,7 +23,7 @@ def is_audio_file(event, index: int) -> bool:
 
 def file_stt_enabled(runner) -> bool:
     config = getattr(runner, "config", None)
-    return getattr(config, "stt_enabled", True) and getattr(config, "stt_transcribe_audio_files", True)
+    return getattr(config, "stt_enabled", True) and getattr(config, "stt_transcribe_audio_files", False)
 
 
 async def guard_audio_files(runner, event, paths: list[str], memo: dict) -> None:

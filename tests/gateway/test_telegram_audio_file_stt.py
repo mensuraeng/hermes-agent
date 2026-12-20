@@ -2,9 +2,13 @@
 
 import asyncio
 import logging
+import os
 import subprocess
+import threading
+import time
 import wave
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -15,13 +19,15 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.session_envelope import restore_native, snapshot_native
 from speech.transcription.audio import _find_ffmpeg_binary, _find_ffprobe_binary
+from speech.transcription.command import _transcribe_command_stt
+from speech.transcription.local import _transcribe_local_command
 from plugins.platforms.telegram.adapter import TelegramAdapter
 import hermes_yaml as yaml
 
 
 def _runner(**stt):
     runner = GatewayRunner.__new__(GatewayRunner)
-    runner.config = GatewayConfig.from_dict({"stt": stt})
+    runner.config = GatewayConfig.from_dict({"stt": {"transcribe_audio_files": True, **stt}})
     runner.adapters = {}
     runner._model = "test-model"
     runner._base_url = ""
@@ -73,8 +79,8 @@ async def test_file_stt_failure_keeps_attachment_and_next_turn(tmp_path, kind, f
     runner = _runner()
     first = _event(tmp_path / "failed.m4a", kind)
     following = _event(tmp_path / "following.m4a", kind)
-    rejected = {"success": False, "error": "control failure"}
-    outcome = rejected if failure == "unsuccessful" else RuntimeError("control failure")
+    rejected = {"success": False, "error": "stderr: PARTIAL_256"}
+    outcome = rejected if failure == "unsuccessful" else RuntimeError("stderr: PARTIAL_256")
     transcript = "control transcript privacy canary"
     with patch("speech.transcription.audio._probe_audio_duration", return_value=45), patch(
         "speech.transcription.transcriber.transcribe_audio",
@@ -90,6 +96,7 @@ async def test_file_stt_failure_keeps_attachment_and_next_turn(tmp_path, kind, f
     assert stt.call_count == 2
     assert fallback.call_count == int(failure == "unsuccessful")
     assert transcript not in caplog.text
+    assert "PARTIAL_256" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -178,7 +185,8 @@ async def test_merged_voice_and_long_file_keep_separate_budgets(tmp_path, file_f
     stt.assert_called_once_with(str(tmp_path / "voice.ogg"), None, "gateway")
     assert transcripts == ["voice still works"]
     assert "15 minutes" in text
-    image_paths, audio_paths, audio_file_paths, videos = _runner()._classify_inbound_media(event, False)
+    runner = _runner()
+    image_paths, audio_paths, audio_file_paths, videos = runner._classify_inbound_media(event, False, runner=runner)
     assert audio_paths == event.media_urls
     assert not image_paths and not audio_file_paths and not videos
 
@@ -186,7 +194,7 @@ async def test_merged_voice_and_long_file_keep_separate_budgets(tmp_path, file_f
 @pytest.mark.asyncio
 async def test_native_roundtrip_retains_mixed_attachment_limits(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "1")
-    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner = GatewayRunner(GatewayConfig(stt_transcribe_audio_files=True, sessions_dir=tmp_path / "sessions"))
     runner.adapters = {Platform.TELEGRAM: TelegramAdapter(PlatformConfig(enabled=True, token="fake"))}
     voice = _event(_wav(tmp_path, 1), MessageType.VOICE, "audio/wav")
     file = _event(tmp_path / "long.m4a")
@@ -253,3 +261,119 @@ async def test_unreadable_cached_audio_never_calls_stt(tmp_path):
         text = await _runner()._prepare_inbound_message_text(event=event, source=event.source, history=[])
     stt.assert_not_called()
     assert "duration could not be verified" in text
+
+
+@pytest.mark.parametrize("settings", [{}, {"stt": {"enabled": True}}])
+def test_f00d0df_default_keeps_files_as_attachments(tmp_path, monkeypatch, settings):
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(settings))
+    runner = _runner()
+    event = _event(tmp_path / "item.m4a")
+    for config in (GatewayConfig(), GatewayConfig.from_dict(settings), load_gateway_config(),
+                   GatewayConfig.from_dict(DEFAULT_CONFIG)):
+        runner.config = config
+        assert runner._classify_inbound_media(event, False, runner=runner)[1:3] == ([], event.media_urls)
+        assert runner._pending_event_audio_paths(event) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("stage", ["primary", "fallback"])
+async def test_file_deadline_reaps_command_and_notifies(tmp_path, stage):
+    runner = _runner(transcribe_audio_files=True, audio_file_timeout_seconds=3)
+    runner.config.stt_echo_transcripts = False
+    adapter = AsyncMock()
+    runner._delivery_adapter_for = lambda source: adapter
+    path = tmp_path / "item.m4a"
+    path.touch()
+    event = _event(path)
+    marker = tmp_path / "started"
+
+    def stall(path, *args):
+        command = (f'echo "$$ {{output_dir}}" > "{marker}"; i=0; '
+                   'while [ "$i" -lt 150 ]; do echo . >&2; sleep 0.1; i=$((i+1)); done')
+        if stage == "primary":
+            return _transcribe_command_stt(path, "test", {"command": command, "timeout": 10}, {})
+        with patch("speech.transcription.local._get_local_command_template", return_value=f"sh -c '{command}'"), patch(
+            "speech.transcription.local._prepare_local_audio", return_value=(path, None),
+        ):
+            return _transcribe_local_command(path, "base", language="en")
+
+    def reject(*args):
+        time.sleep(1)
+        return {"success": False}
+
+    with patch("speech.transcription.audio._probe_audio_duration", return_value=1), patch(
+        "speech.transcription.transcriber.transcribe_audio", side_effect=stall if stage == "primary" else reject,
+    ), patch("speech.transcription.transcriber.transcribe_audio_local_fallback", side_effect=stall) as fallback:
+        text, _ = await asyncio.wait_for(runner._transcribe_pending_audio_event_once(event), 7)
+        await runner._transcribe_pending_audio_event_once(event)
+    assert "could not be transcribed" in text
+    assert fallback.call_count == int(stage == "fallback")
+    adapter.send.assert_awaited_once()
+    assert "Não foi possível transcrever" in adapter.send.call_args.args[1]
+    pid, directory = marker.read_text().strip().split(" ", 1)
+    for _ in range(250):
+        if not Path(directory).exists():
+            break
+        await asyncio.sleep(0.02)
+    assert not Path(directory).exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms("posix")
+async def test_command_stderr_never_reaches_logs(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    path = tmp_path / "item.m4a"
+    path.touch()
+    event = _event(path)
+    runner = _runner()
+    adapter = AsyncMock()
+    runner._delivery_adapter_for = lambda source: adapter
+    config = {"command": "echo PARTIAL_256 >&2; echo OUTPUT_256; exit 17"}
+
+    def fail(path, *args):
+        return _transcribe_command_stt(path, "test", config, {})
+
+    with patch("speech.transcription.audio._probe_audio_duration", return_value=1), patch(
+        "speech.transcription.transcriber.transcribe_audio", side_effect=fail,
+    ), patch("speech.transcription.transcriber.transcribe_audio_local_fallback", return_value={"success": False}):
+        await runner._prepare_inbound_message_text(event=event, source=event.source, history=[])
+    adapter.send.assert_awaited_once()
+    assert "exit=17" in caplog.text
+    assert "PARTIAL_256" not in caplog.text and "OUTPUT_256" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["primary", "fallback"])
+async def test_unresponsive_sdk_does_not_hold_next_turn(tmp_path, stage):
+    runner = _runner(audio_file_timeout_seconds=0.3, echo_transcripts=False)
+    adapter = AsyncMock()
+    runner._delivery_adapter_for = lambda source: adapter
+    release = threading.Event()
+    started = threading.Event()
+
+    def block(*args):
+        started.set()
+        release.wait()
+        return {"success": False}
+
+    primary = block if stage == "primary" else lambda *args: {"success": False}
+    event = _event(tmp_path / "item.m4a")
+    following = _event(tmp_path / "next.m4a")
+    try:
+        with patch("speech.transcription.audio._probe_audio_duration", return_value=1), patch(
+            "speech.transcription.transcriber.transcribe_audio", side_effect=primary,
+        ) as provider, patch("speech.transcription.transcriber.transcribe_audio_local_fallback", side_effect=block):
+            await asyncio.wait_for(runner._transcribe_pending_audio_event_once(event), 3)
+            assert started.is_set()
+            adapter.send.assert_awaited_once()
+            provider.side_effect = None
+            provider.return_value = {"success": True, "transcript": "OK_256"}
+            _, transcripts = await asyncio.wait_for(runner._transcribe_pending_audio_event_once(following), 3)
+            assert transcripts == ["OK_256"]
+    finally:
+        release.set()

@@ -1136,7 +1136,8 @@ DEFAULT_CONFIG = {
     },
     "stt": {
         "enabled": True,
-        "transcribe_audio_files": True,  # Telegram files, verified duration <= 15 minutes
+        "audio_file_timeout_seconds": 120,
+        "transcribe_audio_files": False,  # Telegram files, verified duration <= 15 minutes
         # Echo the raw transcript of gateway voice messages back as a 🎙️ message.
         "echo_transcripts": True,
         # No seeded "provider" (a stored value is an explicit pick; unset = autodetect): local | groq |

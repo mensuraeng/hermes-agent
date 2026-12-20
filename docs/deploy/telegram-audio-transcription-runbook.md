@@ -130,39 +130,63 @@ na janela. Essa organização não constitui barreira técnica de produtores.
 
 ## 5. Conferência funcional e configuração
 
-No cliente Telegram do operador, enviar arquivo curto `AUDIO`, um `DOCUMENT` com
-MIME `audio/*` e uma mensagem `VOICE`. Conferir transcrição correta e resposta única,
-sem efeito operacional real. Não há comando Hermes para gerar esses uploads reais.
-Enviar arquivo de 901 segundos: recusa limpa pelo limite de 15 minutos, anexo
-preservado e próximo turno funcionando. Duração ilegível também deve recusar STT.
-O limite de arquivos não muda a política de `VOICE`.
+Use exclusivamente um perfil de controle **nomeado, dedicado e com serviço próprio**.
+Confira que `PROFILE` e `CONTROL_HOME` apontam para esse mesmo perfil no inventário.
+Aborte se o serviço for compartilhado. Reiniciar o perfil default reinicia todos os
+perfis. Nunca omita `-p`. Se houver trabalho ativo ou uma pergunta `y/N`, responda
+**N**, aguarde a conclusão e confira novamente antes de reiniciar.
 
-Para um perfil de controle declarado em `PROFILE`, executar **antes de cada
-alteração**, guardar os valores privadamente e registrar se a chave estava ausente:
+Antes de cada alteração e após a restauração, leia o arquivo persistido. O comando
+`config get` resolve os defaults e não distingue chaves ausentes. Guarde em privado
+o estado inicial das duas chaves. Não imprima o restante da configuração.
 
 ```bash
-hermes -p "$PROFILE" config get stt
+: "${PROFILE:?perfil de controle obrigatório}" "${CONTROL_HOME:?diretório obrigatório}"
+[ "$PROFILE" != default ] || exit 1
+conferir_stt() {
+  "$PYTHON" - "$CONTROL_HOME/config.yaml" <<'PYTHON'
+import sys, yaml
+from pathlib import Path
+path = Path(sys.argv[1])
+stt = (yaml.safe_load(path.read_text()) or {}).get("stt", {})
+for key in ("enabled", "transcribe_audio_files"):
+    if key in stt and type(stt[key]) is not bool:
+        raise SystemExit("Valor inesperado, conferir em privado")
+    print(key, stt.get(key, "ausente"))
+PYTHON
+}
+conferir_stt
+hermes -p "$PROFILE" config set stt.enabled true
+conferir_stt
+hermes -p "$PROFILE" config set stt.transcribe_audio_files true
+hermes -p "$PROFILE" gateway restart
+```
+
+A transcrição de arquivos começa desligada. Com as duas opções ativas, enviar
+`AUDIO`, `DOCUMENT` com MIME `audio/*` e `VOICE` curtos pelo Telegram de controle.
+Conferir transcrição, resposta única e próximo turno. Um arquivo de 901 segundos
+ou com duração ilegível deve permanecer anexo. Em falha do provedor, conferir o
+aviso direto. O prazo `stt.audio_file_timeout_seconds` é de 120 s por arquivo,
+incluindo a tentativa local. Os 74 s observados no ensaio variam conforme a
+carga da máquina e não constituem um prazo garantido.
+
+```bash
+conferir_stt
 hermes -p "$PROFILE" config set stt.transcribe_audio_files false
 hermes -p "$PROFILE" gateway restart
-```
-
-Se o reinício perguntar `y/N`, responder **N**, esperar trabalho concluir e repetir;
-nunca interromper trabalho. Conferir arquivo como anexo sem STT e `VOICE` ainda
-transcrito. Antes de restaurar, consultar novamente `config get stt`; restaurar
-exatamente o valor guardado com `config set stt.transcribe_audio_files true` ou
-`config unset stt.transcribe_audio_files` se ausente, e reiniciar pelo mesmo comando.
-
-```bash
-hermes -p "$PROFILE" config get stt
+# Conferir arquivo como anexo e VOICE com STT.
+conferir_stt
 hermes -p "$PROFILE" config set stt.enabled false
 hermes -p "$PROFILE" gateway restart
+# Conferir arquivo e VOICE sem STT.
 ```
 
-Conferir arquivo e `VOICE` sem STT. Consultar `config get stt` antes de restaurar o
-valor guardado com `config set stt.enabled true` ou `config unset stt.enabled` se
-ausente, e reiniciar. Se o valor guardado era `false`, restaurar `false`. Para o
-serviço default, omitir `-p "$PROFILE"`. Abortar promoção por erro, duplicação,
-falha de STT ou opt-out ineficaz. Registrar só contagens e booleanos, sem conteúdo.
+Para cada chave, execute `conferir_stt` e restaure o valor inicial com
+`hermes -p "$PROFILE" config set stt.CHAVE VALOR` (true ou false) ou
+`hermes -p "$PROFILE" config unset stt.CHAVE` se ausente. Execute `conferir_stt`
+para comparar com o registro inicial e `hermes -p "$PROFILE" gateway restart`.
+Aborte a promoção por erro, duplicação ou divergência. Registre somente contagens
+e booleanos, sem conteúdo.
 
 ## 6. Rollback primário: somente código para f00d0df
 

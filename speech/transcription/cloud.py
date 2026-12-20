@@ -19,6 +19,7 @@ from urllib.parse import urljoin
 from hermes_cli.version_info import hermes_user_agent
 from utils import is_truthy_value
 from speech.transcription.audio import _transcode_audio_for_stt
+from speech.transcription.deadline import remaining
 from speech.transcription.settings import (
     DEFAULT_GROQ_STT_MODEL, DEFAULT_STT_MODEL, ELEVENLABS_STT_BASE_URL,
     GROQ_BASE_URL, GROQ_MODELS, OPENAI_BASE_URL, OPENAI_MODELS, RETIRED_GROQ_MODELS, STTResponseError,
@@ -54,7 +55,7 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
         client = OpenAI(
             api_key=api_key,
             base_url=base_url,
-            timeout=_config_number(openai_config, "timeout", DEFAULT_STT_TIMEOUT),
+            timeout=remaining(_config_number(openai_config, "timeout", DEFAULT_STT_TIMEOUT)),
             max_retries=_config_number(openai_config, "max_retries", 1, cast=int),
         )
         try:
@@ -77,7 +78,7 @@ def _with_openai_client(api_key: str, base_url: Optional[str], file_path: str, l
                            (APIError, "API error")):
             if isinstance(exc, cls):
                 return _error_result(f"{label}: {exc}")
-        logger.error("%s transcription failed: %s", log_label, exc, exc_info=True)
+        logger.error("%s transcription failed: %s", log_label, type(exc).__name__)
         return _error_result(f"Transcription failed: {exc}")
 
 
@@ -87,7 +88,7 @@ def _cloud_failure(exc: BaseException, file_path: str, label: str, detail: Optio
         return _error_result(f"Permission denied: {file_path}")
     if isinstance(exc, STTResponseError):
         return _error_result(str(exc))
-    logger.error("%s failed: %s", label, exc, exc_info=True)
+    logger.error("%s failed: %s", label, type(exc).__name__)
     return _error_result(f"{label} failed: {exc if detail is None else detail}")
 
 
@@ -222,7 +223,7 @@ def _post_audio_multipart(url: str, headers: dict[str, str], file_path: str, dat
     import requests
     with open(file_path, "rb") as audio_file:
         return requests.post(url, headers=headers, files={"file": (Path(file_path).name, audio_file)},
-                             data=data, timeout=120)
+                             data=data, timeout=remaining(120))
 
 
 def _rest_provider(
@@ -313,7 +314,7 @@ def _transcribe_xai(
                     response = _post_transcription(refreshed_key, _resolve_base_url(refreshed_creds))
             except Exception as retry_exc:
                 logger.warning("xAI STT OAuth refresh-and-retry after HTTP %d failed: %s",
-                               response.status_code, retry_exc)
+                               response.status_code, type(retry_exc).__name__)
         return response
 
     def _log(transcript_text: str, result: dict[str, Any]) -> None:

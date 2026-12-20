@@ -69,7 +69,7 @@ def test_rollback_gate_fails_closed_for_missing_schema_and_checks_all_profiles(t
 @pytest.mark.parametrize("kind", [MessageType.AUDIO, MessageType.DOCUMENT])
 async def test_drain_mixed_admission_before_rollback_preserves_origins_and_bytes(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "1")
-    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner = GatewayRunner(GatewayConfig(stt_transcribe_audio_files=True, sessions_dir=tmp_path / "sessions"))
     runner.config.stt_echo_transcripts = False
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="fake"))
     adapter.send = AsyncMock(side_effect=AssertionError("No transport sends in offline rollback test"))

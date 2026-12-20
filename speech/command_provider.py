@@ -25,7 +25,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Optional
 
-from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
+from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned, stop_owned_group_survivors
+from speech.transcription.deadline import deadline as stt_deadline, remaining as stt_remaining
 from utils import is_truthy_value
 
 
@@ -193,7 +194,7 @@ def provider_popen_group_kwargs(os_name: str) -> dict[str, Any]:
 
 
 def run_command_provider(
-    command: str, timeout: float, env_passthrough: Optional[list] = None,
+    command: str | list[str], timeout: float, env_passthrough: Optional[list] = None,
 ) -> subprocess.CompletedProcess:
     """Run a command-provider shell command with process-tree idle cleanup.
     ``timeout`` is an IDLE timeout, reset whenever the command emits output — a slow-but-alive
@@ -218,7 +219,10 @@ def run_command_provider(
     # flashes a window on windowless hosts). Lossy UTF-8 decode: locale-mismatched bytes
     # must not raise in the reader threads.
     group = provider_popen_group_kwargs(os.name)
-    proc = spawn_owned(command, purpose="tts-command", shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    end = stt_deadline.get()
+    limit = end if end is not None else float("inf")
+    stt_remaining(timeout)  # Do not spawn after a slow setup consumed the budget.
+    proc = spawn_owned(command, purpose="tts-command", shell=isinstance(command, str), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, encoding="utf-8", errors="replace", env=delegated_child_subprocess_env(scrubbed),
                        stdin=subprocess.DEVNULL, **group)
     output_queue: queue.Queue[tuple[str, Optional[str]]] = queue.Queue()
@@ -241,7 +245,7 @@ def run_command_provider(
                for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr))]
     for reader in readers:
         reader.start()
-    deadline = time.monotonic() + timeout
+    deadline = min(time.monotonic() + timeout, limit)
     timed_out = False
     while open_streams:
         remaining = deadline - time.monotonic()
@@ -256,14 +260,17 @@ def run_command_provider(
             open_streams.discard(name)
             continue
         chunks[name].append(chunk)
-        deadline = time.monotonic() + timeout
+        deadline = min(time.monotonic() + timeout, limit)
     if not timed_out:
         try:
             proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             timed_out = True
     if timed_out:
-        terminate_command_process_tree(proc)
+        if end is not None and os.name == "posix":
+            stop_owned_group_survivors(proc.pid, proc=proc, grace=0.1)
+        else:
+            terminate_command_process_tree(proc)
         for reader in readers:
             reader.join(timeout=0.5)
         while not output_queue.empty():

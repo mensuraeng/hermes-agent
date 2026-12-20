@@ -84,7 +84,7 @@ def _silence_midpoints(ffmpeg: str, path: str) -> list[float]:
         result = _run_quiet([ffmpeg, "-hide_banner", "-nostats", "-i", path,
                              "-af", "silencedetect=noise=-35dB:d=0.4", "-f", "null", "-"], timeout=300)
     except (OSError, subprocess.SubprocessError) as exc:  # silence-aware cuts are an optimisation
-        logger.debug("silencedetect failed for %s: %s", path, exc)
+        logger.debug("silencedetect failed for %s: %s", path, type(exc).__name__)
         return []
     starts = [float(v) for v in re.findall(r"silence_start: (-?[\d.]+)", result.stderr)]
     ends = [float(v) for v in re.findall(r"silence_end: ([\d.]+)", result.stderr)]
