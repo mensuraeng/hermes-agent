@@ -189,6 +189,8 @@ async def test_monitor_to_drain_transcribes_and_echoes_pending_voice_once(
 
     adapter = _PendingVoiceAdapter()
     runner = _run_agent_runner(adapter)
+    runner.config.stt_transcribe_audio_files = kind != MessageType.VOICE
+    runner.config.stt_audio_file_timeout_seconds = 120
     source = _source()
     session_key = "telegram:dm:12345"
     event = MessageEvent(
