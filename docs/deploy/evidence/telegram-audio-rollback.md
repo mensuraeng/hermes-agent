@@ -5,13 +5,12 @@ opcional e configuração explícita no caminho de execução. Antes da correç�
 a suíte existente de wake word reproduziu **6 falhas por `TypeError` e 29 passes**.
 Depois, seus **35 casos passaram**, sem alterar esse arquivo de contratos.
 
-A conferência ampliada no Mac terminou com **113 passes, zero falhas e zero skips**:
-76 do módulo de áudio (72 originais mais quatro de falha/continuidade), 35 de wake
-word e duas de deriva documental. Inclui seis contratos de rollback. Os novos
-casos cobrem `success=False`, exceção da STT, anexo preservado, próximo turno útil e
-`caplog` sem transcrição; os casos de sucesso também conferem privacidade no log.
-Runner oficial, extra `messaging`, dois workers, ambiente PM isolado e perfis
-privados temporários. Comandos em `../surface-workflow-commands.md`.
+A conferência ampliada no Surface cobre **120 testes** em sete arquivos, com
+83 casos de áudio, 35 de wake word e dois de deriva documental. Os sete casos
+adicionais verificam o padrão de anexos, a privacidade da saída do comando,
+a limpeza de processos e a continuidade da fila em caso de bloqueio do provedor
+ou da tentativa local. O runner oficial usa um worker e perfis temporários.
+Comandos em `../surface-workflow-commands.md`.
 A conferência integral do workflow permanece com o coordenador no Surface.
 
 O roteiro executável usa `status --deep`, confirmado com `--help` pela CLI em
@@ -58,3 +57,32 @@ conferida é igualdade de hashes dentro de cada execução. Não acessa perfil v
 não abre gateway e não guarda conteúdo real. A limpeza do diretório temporário
 ocorre ao terminar. Esta prova não comprova STT real, topologia de produção ou
 reversão de efeitos externos. Recuperação após tráfego real exige ordem própria.
+
+## Controle de configuração em diretório temporário
+
+Em Linux com Python 3.14, conferimos as 84 versões aplicáveis de
+`uv export --offline --frozen --no-dev --extra messaging --no-hashes --no-emit-project`.
+O interpretador de testes já tinha as dependências do núcleo. Os nove wheels
+restantes, conferidos pelo SHA-256 do lock, ficaram somente no caminho de
+importação, sem instalação. Este ensaio exercita o YAML, sem carregar os SDKs de
+mensageria nem iniciar serviços. `ruamel-yaml==0.18.16` presente, `yaml` ausente.
+
+Executamos em Bash os quatro blocos da seção 5 na ordem publicada, com a mesma
+cópia privada, `enabled: false`, chave de arquivo ausente e um comentário no
+arquivo sintético. Saída com código 0 em 3,47 s:
+
+```text
+ativar SHA256 OK enabled=True transcribe_audio_files=True
+sem-arquivos SHA256 OK enabled=True transcribe_audio_files=False
+sem-stt SHA256 OK enabled=False transcribe_audio_files=False
+restaurar SHA256 OK enabled=False transcribe_audio_files=ausente
+```
+
+O original, a cópia com modo 600, o manifesto e o arquivo restaurado coincidiram
+em `9f3530df8735984053772a557be1a60fc05db5cb328737215cdda0996e61c52f`.
+Com YAML inválido, `ParserError` e código 1 em 0,762 s, o hash antes e depois foi
+`b5199f87e995b92d631807540d8ad582f0788cb3c6ba77b0bdd3b267e1973378`.
+Com o interpretador isolado por `-I -S`, `ModuleNotFoundError` para `ruamel`
+e código 1 em 0,811 s, o primeiro hash permaneceu idêntico. Ambos abortaram
+antes de criar a cópia. Diretório de cópia repetido, edição externa e cópia
+adulterada também retornaram 1 sem modificar o arquivo de controle.

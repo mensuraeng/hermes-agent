@@ -9,8 +9,8 @@ from concurrent.futures import Future
 from contextvars import ContextVar, copy_context
 
 deadline: ContextVar[float | None] = ContextVar("stt_deadline", default=None)
-# A synchronous third-party SDK may ignore cancellation. Keep it out of the gateway's
-# shared executor, bound outstanding calls and let shutdown proceed even if it never returns.
+# Eight stuck SDK calls make the ninth fail fast. No per-call memory cap or slot
+# recovery until the SDK returns, even after the gateway stops awaiting the result.
 _slots = threading.BoundedSemaphore(8)
 
 

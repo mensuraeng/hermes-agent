@@ -136,31 +136,36 @@ Aborte se o serviço for compartilhado. Reiniciar o perfil default reinicia todo
 perfis. Nunca omita `-p`. Se houver trabalho ativo ou uma pergunta `y/N`, responda
 **N**, aguarde a conclusão e confira novamente antes de reiniciar.
 
-Antes de cada alteração e após a restauração, leia o arquivo persistido. O comando
-`config get` resolve os defaults e não distingue chaves ausentes. Guarde em privado
-o estado inicial das duas chaves. Não imprima o restante da configuração.
+Antes da primeira alteração, confirme o perfil e suspenda edições concorrentes
+do arquivo. Em Bash, defina `PROFILE`, `CONTROL_HOME`, `CANDIDATE`, `PYTHON` e
+`BACKUP_ROOT` conforme o inventário. Escolha um nome **novo** para `STT_COPY` em
+cada ensaio. Mantenha a mesma sessão Bash e o mesmo diretório até restaurar.
+Cada etapa abaixo roda com interrupção em erro. Em qualquer saída diferente de
+zero, pare a sequência, preserve a cópia e confira o estado em privado. Nunca
+continue para o reinício após uma falha.
 
 ```bash
-: "${PROFILE:?perfil de controle obrigatório}" "${CONTROL_HOME:?diretório obrigatório}"
-[ "$PROFILE" != default ] || exit 1
-conferir_stt() {
-  "$PYTHON" - "$CONTROL_HOME/config.yaml" <<'PYTHON'
-import sys, yaml
-from pathlib import Path
-path = Path(sys.argv[1])
-stt = (yaml.safe_load(path.read_text()) or {}).get("stt", {})
-for key in ("enabled", "transcribe_audio_files"):
-    if key in stt and type(stt[key]) is not bool:
-        raise SystemExit("Valor inesperado, conferir em privado")
-    print(key, stt.get(key, "ausente"))
-PYTHON
-}
-conferir_stt
-hermes -p "$PROFILE" config set stt.enabled true
-conferir_stt
-hermes -p "$PROFILE" config set stt.transcribe_audio_files true
-hermes -p "$PROFILE" gateway restart
+STT_COPY="${BACKUP_ROOT:?}/stt-controle-01"
+controle_stt() (
+  set -euo pipefail
+  umask 077
+  : "${PROFILE:?}" "${CONTROL_HOME:?}" "${CANDIDATE:?}" "${PYTHON:?}" "${STT_COPY:?}"
+  [ "$PROFILE" != default ] || exit 1
+  "$PYTHON" -P "$CANDIDATE/docs/deploy/telegram-audio-control.py" \
+    "$1" "$PROFILE" "$CONTROL_HOME" "$STT_COPY"
+)
+controle_stt ativar
 ```
+
+O utilitário lê o YAML persistido com `hermes_yaml` do candidato, que usa
+`ruamel-yaml` do núcleo. O comando `config get` resolve defaults e oculta
+ausências. Antes da primeira alteração, o utilitário cria uma cópia privada
+exclusiva, registra o SHA-256 e o caminho do perfil e relê os três arquivos.
+Cada etapa verifica o hash, o perfil e o estado esperado antes de substituir
+`config.yaml` atomicamente. Não sobrescreva a cópia nem publique seu conteúdo.
+Exija `SHA256 OK`, confira os dois booleanos e só então execute separadamente
+`hermes -p "$PROFILE" gateway restart` no serviço dedicado após **cada** etapa
+bem-sucedida, inclusive a restauração. O utilitário não reinicia serviços.
 
 A transcrição de arquivos começa desligada. Com as duas opções ativas, enviar
 `AUDIO`, `DOCUMENT` com MIME `audio/*` e `VOICE` curtos pelo Telegram de controle.
@@ -170,23 +175,36 @@ aviso direto. O prazo `stt.audio_file_timeout_seconds` é de 120 s por arquivo,
 incluindo a tentativa local. Os 74 s observados no ensaio variam conforme a
 carga da máquina e não constituem um prazo garantido.
 
+**Saturação.** O processo compartilha oito vagas para chamadas de STT de arquivos.
+Se um SDK síncrono ignorar o prazo, a fila avança, mas a chamada retém sua vaga
+até retornar. Com oito vagas ocupadas, a nona falha imediatamente sem executar STT.
+Não há limite de memória por chamada nem recuperação automática das vagas se o
+SDK nunca retornar. Acompanhe a memória residente do processo, a duração das
+tentativas e a contagem de `STT ... error=TimeoutError`, sem coletar conteúdo.
+Aborte a promoção e suspenda novos envios se houver falhas imediatas após
+timeouts, crescimento contínuo de memória ou ausência de recuperação após o
+prazo. Não provoque saturação no serviço. Preserve a cópia para restauração
+controlada e encaminhe o incidente ao responsável pelo serviço.
+
 ```bash
-conferir_stt
-hermes -p "$PROFILE" config set stt.transcribe_audio_files false
-hermes -p "$PROFILE" gateway restart
-# Conferir arquivo como anexo e VOICE com STT.
-conferir_stt
-hermes -p "$PROFILE" config set stt.enabled false
-hermes -p "$PROFILE" gateway restart
-# Conferir arquivo e VOICE sem STT.
+controle_stt sem-arquivos
 ```
 
-Para cada chave, execute `conferir_stt` e restaure o valor inicial com
-`hermes -p "$PROFILE" config set stt.CHAVE VALOR` (true ou false) ou
-`hermes -p "$PROFILE" config unset stt.CHAVE` se ausente. Execute `conferir_stt`
-para comparar com o registro inicial e `hermes -p "$PROFILE" gateway restart`.
-Aborte a promoção por erro, duplicação ou divergência. Registre somente contagens
-e booleanos, sem conteúdo.
+Após conferir e reiniciar, verificar arquivo como anexo e `VOICE` com STT.
+
+```bash
+controle_stt sem-stt
+```
+
+Após conferir e reiniciar, verificar arquivo e `VOICE` sem STT.
+
+```bash
+controle_stt restaurar
+```
+
+A restauração repõe os bytes originais, inclusive as chaves ausentes, e recusa
+alterações externas. Conferir o resultado, reiniciar o perfil dedicado e validar
+o estado inicial. Abortar a promoção por erro, duplicação ou divergência.
 
 ## 6. Rollback primário: somente código para f00d0df
 
