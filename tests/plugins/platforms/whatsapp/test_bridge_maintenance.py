@@ -2,7 +2,7 @@
 
 import asyncio
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -65,7 +65,7 @@ def held(h):
 
 def proof(instance=INSTANCE, **changes):
     value = dict(company="mensura", connected=True, number_bound=True, authenticated_owner=True,
-                 owner_instance=instance, observed_at=datetime.now(timezone.utc).isoformat())
+                 owner_instance=instance, observed_at=datetime.now(UTC).isoformat())
     value.update(changes)
     return {"ok": True, "status": value}
 
@@ -297,8 +297,8 @@ def test_respawn_refuses_unsafe_preconditions(harness, reason):
 
 @pytest.mark.parametrize("field,value", [("connected", False), ("number_bound", False),
     ("authenticated_owner", False), ("company", "OTHER"),
-    ("observed_at", (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()),
-    ("observed_at", (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat())])
+    ("observed_at", (datetime.now(UTC) - timedelta(minutes=1)).isoformat()),
+    ("observed_at", (datetime.now(UTC) + timedelta(minutes=1)).isoformat())])
 def test_bad_final_proof_keeps_hold(harness, transport, field, value):
     h = harness
     held(h)

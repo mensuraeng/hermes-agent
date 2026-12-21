@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -34,7 +34,7 @@ def write(box, value):
 
 def command(box, sequence=1, **changes):
     value = dict(op="hold", epoch=box.epoch, sequence=sequence, hold_id=HOLD,
-                 expires_at=(datetime.now(timezone.utc) + timedelta(seconds=15)).isoformat())
+                 expires_at=(datetime.now(UTC) + timedelta(seconds=15)).isoformat())
     value.update(changes)
     return value
 
@@ -56,8 +56,8 @@ def test_only_exact_lifecycle_requests_are_dispatched_once(box, control):
 
 @pytest.mark.parametrize("changes", [{"op": "send"}, {"endpoint": "PLACEHOLDER"},
     {"epoch": "INVALID"}, {"hold_id": "INVALID"}, {"sequence": True},
-    {"expires_at": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()},
-    {"expires_at": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()},
+    {"expires_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()},
+    {"expires_at": (datetime.now(UTC) + timedelta(minutes=1)).isoformat()},
     {"body": "SYNTHETIC_ONLY"}, {"expected_hash": "a" * 16}, {"op": ["hold"]}])
 def test_invalid_commands_do_not_reach_owner(box, control, changes):
     write(box, command(box, **changes))

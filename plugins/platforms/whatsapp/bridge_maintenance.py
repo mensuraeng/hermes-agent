@@ -4,7 +4,7 @@ import asyncio
 import re
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from uuid import UUID, uuid4
@@ -217,8 +217,8 @@ class OwnerMaintenance:
                 payload = await response.json()
         proof = payload.get("status", {}) if isinstance(payload, dict) and payload.get("ok") is True else {}
         try:
-            stamp = datetime.fromisoformat(proof["observed_at"].replace("Z", "+00:00"))
-            age = (datetime.now(timezone.utc) - stamp).total_seconds()
+            stamp = datetime.fromisoformat(proof["observed_at"])
+            age = (datetime.now(UTC) - stamp).total_seconds()
             instance = str(UUID(proof["owner_instance"]))
             valid = (proof.get("company") == "mensura" and 0 <= age <= 5
                      and all(proof.get(key) is True for key in ("connected", "number_bound", "authenticated_owner")))
