@@ -13,9 +13,12 @@ def _flag(parser, *names, help, **kw):
 
 def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     """Attach the ``cron`` subcommand (and its sub-actions) to ``subparsers``."""
+    from cron.alert_probe.cli import add_parser as add_probe_parser
+
     cron_parser = subparsers.add_parser(
         "cron", help="Cron job management", description="Manage scheduled tasks")
     cron_subparsers = cron_parser.add_subparsers(dest="cron_command")
+    add_probe_parser(cron_subparsers)
 
     cron_list = cron_subparsers.add_parser("list", help="List scheduled jobs")
     _flag(cron_list, "--all", help="Include disabled and completed jobs")
