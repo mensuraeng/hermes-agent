@@ -20,6 +20,9 @@ from gateway.platforms._shared import (
 from gateway.platforms.send_targets import StandaloneSendPolicy, regex_stripped_parser
 from hermes_cli._subprocess_compat import windows_detach_flags
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
+from .bridge_maintenance import Launch, MaintenanceDenied, OwnerMaintenance, bridge_argv, is_held
+from .bridge_maintenance_control import prepare_control, stop_control
+from .bridge_sources import bridge_source_hash as _bridge_source_hash, file_content_hash as _file_content_hash
 from hermes_constants import (ensure_private_store, find_node_executable, get_hermes_dir, with_hermes_node_path)
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -400,29 +403,6 @@ def _is_allowed_bridge_path(url: str) -> bool:
 PASSKEY_REQUIRED_EXIT = 78
 
 
-def _file_content_hash(path: Path) -> str:
-    """First 16 hex chars of SHA-256 of *path* ("" if unreadable); bridge.js reports its own as ``/health`` ``scriptHash``."""
-    import hashlib
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-    except OSError:
-        return ""
-
-
-def _bridge_source_hash(bridge_path: Path) -> str:
-    """``scriptHash`` over bridge, auth and trusted-owner sources (name-delimited); "" if unreadable.
-    The auth helper is in the hash so a long-lived bridge with stale auth code is restarted, not adopted."""
-    import hashlib
-    digest = hashlib.sha256()
-    try:
-        for path in (bridge_path, bridge_path.with_name("bridge_auth.js"),
-                     bridge_path.with_name("trusted_owner.js")):
-            digest.update(path.name.encode("utf-8") + b"\0" + path.read_bytes() + b"\0")
-    except OSError:
-        return ""
-    return digest.hexdigest()[:16]
-
-
 _BRIDGE_TOKEN_FILE = ".bridge-token"
 
 
@@ -644,6 +624,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     """Transport over a local Node.js (Baileys) HTTP bridge; behavior lives in ``WhatsAppBehaviorMixin``. config.extra: bridge_script /
     bridge_port (3000) / session_path, dm_policy / group_policy (open|allowlist|disabled|pairing), allow_from / group_allow_from, send_read_receipts."""
 
+    lifecycle_held = property(is_held)
+
     _DEFAULT_BRIDGE_DIR = None  # resolved in __init__
     splits_long_messages = True  # send() chunks via truncate_message()
     serial_receive_loop = True  # the bridge poll loop awaits each media message before the next
@@ -710,6 +692,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     def _bridge_req(self, method: str, path: str, timeout: float, **kwargs):
         """``session.<method>`` context manager for a bridge endpoint (caller must ``async with``)."""
         import aiohttp
+        if is_held(self):
+            raise MaintenanceDenied()
         return getattr(self._http_session, method)(self._bridge_url(path), **kwargs, timeout=aiohttp.ClientTimeout(total=timeout))
 
     async def _probe_bridge_health(self) -> tuple[bool, Any]:
@@ -778,6 +762,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         DMs with the allowlist it was spawned with (#126824). A missing record is stale by
         definition — the same policy as a missing ``scriptHash``.
         """
+        if self.config.extra.get("owner_policy") is not None:
+            return False  # Policy arguments of an unowned bridge cannot be attested.
         recorded = ""
         with suppress(OSError):
             recorded = (self._session_path / _BRIDGE_FINGERPRINT_FILE).read_text(encoding="utf-8-sig").strip()
@@ -977,6 +963,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Start (or adopt) the Node.js bridge and wait for it to be ready."""
+        self._maintenance_mailbox = prepare_control(self.config.extra)
         if find_node_executable("node") is None:
             import pm
 
@@ -1058,15 +1045,22 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             if node is None:
                 raise RuntimeError("Node.js is no longer available; run `hermes pm install`")
             bridge_env = self._bridge_env()
-            self._bridge_process = _spawn_bridge_process(
-                [node, str(bridge_path), "--port", str(self._bridge_port), "--session", str(self._session_path),
-                 "--mode", _wenv("WHATSAPP_MODE", "self-chat")], bridge_log_fh, bridge_env, store_umask)
+            argv = bridge_argv(node, bridge_path, self._bridge_port, self._session_path,
+                               _wenv("WHATSAPP_MODE", "self-chat"), self.config.extra)
+            self._bridge_process = _spawn_bridge_process(argv, bridge_log_fh, bridge_env, store_umask)
+            if self.config.extra.get("bridge_maintenance_enabled") is True:
+                self._maintenance = OwnerMaintenance(
+                    self, Launch.snapshot(argv, bridge_env, store_umask), _spawn_bridge_process,
+                    lambda child: _write_bridge_pidfile(self._session_path, child.pid, self._bridge_port), lambda: _bridge_source_hash(Path(self._bridge_script)),
+                    _port_listener_pids, _authenticated_bridge_health)
             _write_bridge_pidfile(self._session_path, self._bridge_process.pid, self._bridge_port)
             _write_bridge_fingerprint(self._session_path, _bridge_config_fingerprint(bridge_env, self._bridge_package_hash()))
             if not await self._wait_for_bridge():
                 return False
             self._attach_to_bridge(self._bridge_process)
             self._mark_connected()
+            if self._maintenance_mailbox:
+                self._maintenance_mailbox.start(self._maintenance)
             print(f"[{self.name}] Bridge started on port {self._bridge_port}")
             self._wire_plugin_handlers(None)
             return True
@@ -1139,6 +1133,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         return True
 
     async def _check_managed_bridge_exit(self) -> Optional[str]:
+        if is_held(self):
+            return None
         returncode = self._bridge_process.poll() if self._bridge_process is not None else None
         if returncode is None:
             return None
@@ -1169,6 +1165,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Stop the WhatsApp bridge and clean up any orphaned processes."""
         self._shutting_down = True  # flip BEFORE signalling so send()/poll loop don't report the intentional exit as fatal
+        await stop_control(self)
         if not self._bridge_process:
             print(f"[{self.name}] Disconnecting (external bridge left running)")
         else:
@@ -1199,6 +1196,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         print(f"[{self.name}] Disconnected")
 
     async def _bridge_unavailable(self) -> Optional[str]:
+        if is_held(self):
+            return "Bridge maintenance hold"
         return "Not connected" if not self._running or not self._http_session else (await self._check_managed_bridge_exit() or None)
 
     # ── Group send lock, Telegram mirror and delivery check (inert without WHATSAPP_GROUP_SEND_CHATS) ──

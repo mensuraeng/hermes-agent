@@ -45,6 +45,7 @@ def _pm_node(monkeypatch):
     """Stand-in for PM's Node/npm; the user's PATH copy is never picked up."""
     from plugins.platforms.whatsapp import adapter as whatsapp_adapter
     monkeypatch.setattr(whatsapp_adapter, "find_node_executable", lambda name: f"/pm/{name}")
+    monkeypatch.setattr("plugins.platforms.whatsapp.bridge_ownership.port_is_free", lambda port: True)
 
 
 def _make_adapter(bridge_script: str = "/tmp/test-bridge.js",
@@ -55,6 +56,7 @@ def _make_adapter(bridge_script: str = "/tmp/test-bridge.js",
     adapter = WhatsAppAdapter.__new__(WhatsAppAdapter)
     adapter.platform = Platform.WHATSAPP
     adapter.config = MagicMock()
+    adapter.config.extra = {}
     adapter._bridge_port = 19876
     adapter._bridge_script = bridge_script
     adapter._session_path = Path(os.path.abspath(os.path.expanduser(str(session_path))))
@@ -554,7 +556,8 @@ class TestConfigFingerprintAdoption:
             assert await self._reuse(adapter, bridge_dir / "bridge.js") is False
 
     @pytest.mark.asyncio
-    async def test_spawn_writes_fingerprint_of_spawn_env(self, tmp_path):
+    @pytest.mark.parametrize("owner_policy", [None, "/SYNTHETIC_POLICY"])
+    async def test_spawn_writes_fingerprint_of_spawn_env(self, tmp_path, owner_policy):
         from plugins.platforms.whatsapp.adapter import (
             _BRIDGE_FINGERPRINT_FILE, _bridge_config_fingerprint,
         )
@@ -565,6 +568,8 @@ class TestConfigFingerprintAdoption:
             bridge_script=str(bridge_dir / "bridge.js"),
             session_path=tmp_path / "session",
         )
+        if owner_policy is not None:
+            adapter.config.extra["owner_policy"] = owner_policy
         mock_proc = MagicMock()
         mock_proc.poll.return_value = 1
         mock_proc.returncode = 1
@@ -578,6 +583,8 @@ class TestConfigFingerprintAdoption:
              patch.object(adapter, "_acquire_platform_lock", return_value=True, create=True):
             await adapter.connect()
 
+        if owner_policy is not None:
+            assert mock_popen.call_args.args[0][-2:] == ["--owner-policy", owner_policy]
         recorded = (tmp_path / "session" / _BRIDGE_FINGERPRINT_FILE).read_text(encoding="utf-8").strip()
         assert recorded == _bridge_config_fingerprint(mock_popen.call_args.kwargs["env"], adapter._bridge_package_hash())
 

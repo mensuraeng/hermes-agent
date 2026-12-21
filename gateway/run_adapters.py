@@ -25,6 +25,7 @@ from gateway.config import (
     Platform,
     platform_binds_port as _platform_binds_port,
 )
+from gateway.adapter_maintenance import lifecycle_held
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.run_adapters_recovery import (
@@ -308,6 +309,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     async def _handle_adapter_fatal_error_detached(self, adapter: BasePlatformAdapter) -> None:
         """Run the fatal handler; a platform left stranded (not reconnected, not queued, not
         intentionally disabled) exits the gateway with failure so the service manager restarts it."""
+        if lifecycle_held(adapter):
+            return
         try:
             # Outer hard deadline: the stranded check in ``finally`` only runs when we return.
             timeout = self._adapter_disconnect_timeout_secs()
@@ -375,6 +378,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             self._queue_retryable_fatal_platform(adapter)
 
     async def _handle_adapter_fatal_error_impl(self, adapter: BasePlatformAdapter) -> None:
+        if lifecycle_held(adapter):
+            return
         # Snapshot the slot owner first: a stale notification must not touch a healthy platform.
         existing = self.adapters.get(adapter.platform)
         if existing is not None and existing is not adapter:
@@ -830,7 +835,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         from gateway.run import _dispose_unused_adapter, _platform_has_bot_credential
         info = self._failed_platforms.get(platform)
         # None: removed concurrently since the caller's snapshot. Paused needs /platforms resume.
-        if info is None or info.get("paused"):
+        if info is None or info.get("paused") or lifecycle_held(info.get("predecessor")):
             return
         self._flag_reconnect_needs_attention(platform, info, now)
         if now < info["next_retry"]:
@@ -850,7 +855,13 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             from gateway.platform_registry import platform_registry
             # A re-armed plugin import + register() joins its load deadline: run it off the event loop.
             await self._run_in_executor_with_context(platform_registry.get, platform.value)
+            if lifecycle_held(info.get("predecessor")):
+                return
             adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
+            if lifecycle_held(info.get("predecessor")):
+                if adapter is not None:
+                    await _dispose_unused_adapter(adapter)
+                return
             if not adapter:
                 if not self._adapter_may_heal(platform, platform_config):
                     # Became builtin/registered-but-None: a config change is needed, so stop retrying.
