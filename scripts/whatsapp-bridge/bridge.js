@@ -36,6 +36,7 @@ import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, 
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
+import { QueueArchive, preserveEnqueue, preservationFence } from './queue_archive.js';
 import {
   createTrustedOwner, loadOwnerPolicy, mountTrustedOwner, enqueueOwnerMessage, createSocketCallbacks,
 } from './trusted_owner.js';
@@ -126,7 +127,7 @@ try {
   // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
   const entryPath = fileURLToPath(import.meta.url);
   const digest = createHash('sha256');
-  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js'), path.join(path.dirname(entryPath), 'trusted_owner.js')]) {
+  for (const sourcePath of [entryPath, ...['bridge_auth.js', 'trusted_owner.js', 'queue_archive.js'].map(name => path.join(path.dirname(entryPath), name))]) {
     digest.update(path.basename(sourcePath));
     digest.update('\0');
     digest.update(readFileSync(sourcePath));
@@ -303,6 +304,17 @@ let lidToPhone = buildLidMap();
 const logger = pino({ level: 'warn' });
 
 // Message queue for polling
+let queueArchive = null;
+const archiveDirectory = getArg('queue-archive', '');
+if (archiveDirectory) {
+  try {
+    if (!getArg('owner-policy-sha256', '')) throw new Error('unbound');
+    queueArchive = new QueueArchive(archiveDirectory);
+  } catch {
+    console.error('Queue preservation unavailable');
+    process.exit(78);
+  }
+}
 const messageQueue = [];
 const MAX_QUEUE_SIZE = 100;
 
@@ -414,7 +426,7 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }, s
     botIds: [],
     timestamp: Math.floor(Date.now() / 1000),
   };
-  enqueueOwnerMessage(messageQueue, event, trustedOwner, sourceSocket);
+  enqueuePreservedMessage(event, sourceSocket);
   if (messageQueue.length > MAX_QUEUE_SIZE) {
     messageQueue.shift();
   }
@@ -431,7 +443,12 @@ const deliveryQueue = [];
 function enqueueDeliveryStatus(args) {
   const event = deliveryStatusEvent({ ...args, isOwnSend: id => recentlySentIds.has(id) });
   if (!event) return;
-  deliveryQueue.push(event);
+  try {
+    preserveEnqueue(queueArchive, 'delivery', deliveryQueue, event);
+  } catch {
+    trustedOwner.reset(); // Health refuses preservation; never publish an uncommitted event.
+    return;
+  }
   if (deliveryQueue.length > MAX_QUEUE_SIZE) {
     deliveryQueue.shift();
   }
@@ -452,6 +469,14 @@ const trustedOwner = createTrustedOwner({
   policy: ownerPolicy,
   socketState: () => ({ socket: sock, connected: connectionState === 'connected' }),
 });
+function enqueuePreservedMessage(event, sourceSocket) {
+  try {
+    preserveEnqueue(queueArchive, 'message', messageQueue, event,
+      () => enqueueOwnerMessage(messageQueue, event, trustedOwner, sourceSocket));
+  } catch {
+    trustedOwner.reset();
+  }
+}
 let connectionState = 'disconnected';
 
 function emitPairEvent(event) {
@@ -956,7 +981,7 @@ async function startSocket() {
         mediaType: event.mediaType,
         mediaUrls: event.mediaUrls,
       });
-      enqueueOwnerMessage(messageQueue, event, trustedOwner, intakeSocket);
+      enqueuePreservedMessage(event, intakeSocket);
       emitDebugEvent({
         stage: 'queued',
         chatId: redactWhatsAppId(chatId),
@@ -1025,6 +1050,7 @@ app.get('/auth-proof', (req, res) => {
 // after the gate so an unauthenticated caller cannot drive the body parser.
 app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
 app.use(express.json());
+app.use(preservationFence(queueArchive));
 mountTrustedOwner(app, trustedOwner);
 
 // Poll for new messages (long-poll style)
@@ -1328,6 +1354,7 @@ app.get('/health', (req, res) => {
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
     ownerPolicyHash,
+    queueArchive: queueArchive ? queueArchive.proof() : { state: 'disabled', durable: false },
     sendReadReceipts: SEND_READ_RECEIPTS,
     waVersion: waVersion.version ? waVersion.version.join('.') : null,
     waVersionSource: waVersion.source,

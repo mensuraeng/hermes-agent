@@ -13,6 +13,7 @@ import aiohttp
 
 from .bridge_maintenance_errors import MaintenanceDenied
 from .bridge_policy_snapshot import PolicySnapshot
+from .bridge_queue_proof import require_queue_proof
 
 
 def bridge_argv(node, script, port, session, mode, extra):
@@ -21,6 +22,13 @@ def bridge_argv(node, script, port, session, mode, extra):
     policy = configured_policy(extra)
     if policy is not None:
         argv.extend(["--owner-policy", policy])
+    archive = extra.get("queue_archive_directory")
+    if archive is not None:
+        if (extra.get("bridge_maintenance_enabled") is not True or not policy
+                or type(archive) is not str or not Path(archive).is_absolute()
+                or "\n" in archive or not archive):
+            raise MaintenanceDenied()
+        argv.extend(["--queue-archive", archive])
     return argv
 
 
@@ -71,10 +79,12 @@ class OwnerMaintenance:
     entries are refused. This is not a pause for other platforms or external senders.
     """
 
-    def __init__(self, owner, launch, spawn, record, source_hash, listeners, authenticate):
+    def __init__(self, owner, launch, spawn, record, source_hash, listeners, authenticate,
+                 queue_proof=require_queue_proof):
         self.owner, self.launch = owner, launch
         self.spawn, self.record = spawn, record
         self.source_hash, self.listeners, self.authenticate = source_hash, listeners, authenticate
+        self.queue_proof = queue_proof
         self.process = owner._bridge_process
         self.lock = asyncio.Lock()
         self.hold_id = None
@@ -143,6 +153,7 @@ class OwnerMaintenance:
         if a._http_session:
             await a._http_session.close()
         a._http_session = None
+        await self.queue_proof(self)
         self._active()
         a._terminate_bridge(force=False)
         try:
@@ -219,6 +230,8 @@ class OwnerMaintenance:
         return instance
 
     async def _release(self, expected_hash=None):
+        if "--queue-archive" in self.launch.argv:
+            raise MaintenanceDenied()  # This candidate never enables polling or replies.
         if self.phase != "ready_held" or self.process.poll() is not None:
             raise MaintenanceDenied()
         instance = await self._proof()
