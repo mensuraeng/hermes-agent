@@ -914,7 +914,13 @@ def cron_notepad(args) -> int:
 
 
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
+def _cron_probe_alert(args):
+    from cron.alert_probe.cli import command
+    return command(args)
+
+
 _CRON_SUBCOMMANDS = {
+    "probe-alert": _cron_probe_alert,
     "list": lambda a: cron_list(getattr(a, "all", False)) or 0,
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
