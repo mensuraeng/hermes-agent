@@ -16,6 +16,7 @@ from plugins.platforms.whatsapp.bridge_maintenance import (
 )
 
 from plugins.platforms.whatsapp.bridge_maintenance_control import Mailbox
+from plugins.platforms.whatsapp.bridge_queue_proof import require_queue_proof
 
 HOLD = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 INSTANCE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -48,7 +49,8 @@ def harness(tmp_path):
     policy.chmod(0o600)
     launch = Launch.snapshot(["NODE", "BRIDGE", "--owner-policy", str(policy)], {"SCOPE": "ORIGINAL"}, 0o077)
     control = OwnerMaintenance(owner, launch, MagicMock(return_value=new), MagicMock(),
-                               MagicMock(return_value=SOURCE), MagicMock(return_value=[]), AsyncMock())
+                               MagicMock(return_value=SOURCE), MagicMock(return_value=[]), AsyncMock(),
+                               queue_proof=AsyncMock())
     owner._maintenance = control
     return SimpleNamespace(owner=owner, control=control, old=old, new=new)
 
@@ -106,6 +108,92 @@ def test_policy_forwarded_and_required_for_maintenance():
             bridge_argv("N", "B", 3000, "S", "M", {"owner_policy": bad})
     with pytest.raises(MaintenanceDenied):
         bridge_argv("N", "B", 3000, "S", "M", {"bridge_maintenance_enabled": True})
+
+
+def test_preservation_requires_explicit_maintenance_policy():
+    extra = {"owner_policy": "/SYNTHETIC_POLICY", "bridge_maintenance_enabled": True,
+             "queue_archive_directory": "/SYNTHETIC_ARCHIVE"}
+    assert bridge_argv("N", "B", 3000, "S", "M", extra)[-2:] == ["--queue-archive", "/SYNTHETIC_ARCHIVE"]
+    for bad in ["relative", "", 3, "/BAD\nVALUE"]:
+        with pytest.raises(MaintenanceDenied):
+            bridge_argv("N", "B", 3000, "S", "M", dict(extra, queue_archive_directory=bad))
+    with pytest.raises(MaintenanceDenied):
+        bridge_argv("N", "B", 3000, "S", "M", dict(extra, bridge_maintenance_enabled=False))
+
+
+def test_no_preservation_proof_means_no_child_termination(harness):
+    h = harness
+    h.control.queue_proof = require_queue_proof
+    with pytest.raises(MaintenanceDenied):
+        run(h.control.request("hold", HOLD))
+    h.old.terminate.assert_not_called()
+    h.old.kill.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [{"durable":False}, {"transport_enabled":True},
+                         {"replay_enabled":True}, {"bytes":-1}, {"records":True},
+                         {"chain_sha256":"invalid"}, {"extra":"field"}])
+def test_queue_receipt_invalid_is_denied_after_authenticated_wait(harness, transport, change):
+    h = harness
+    h.control.launch = Launch.snapshot(["NODE", "BRIDGE", "--owner-policy", h.control.launch.policy.original, "--queue-archive", "/SYNTHETIC_ARCHIVE"], {}, 0o077)
+    receipt = dict(state="preserving_only", durable=True, records=1, bytes=1,
+                   chain_sha256="a"*64, transport_enabled=False, replay_enabled=False)
+    receipt.update(change)
+    health = dict(scriptHash=SOURCE, ownerPolicyHash=h.control.launch.policy.digest, queueArchive=receipt)
+    h.control.authenticate.return_value = (True, health)
+    with pytest.raises(MaintenanceDenied):
+        run(require_queue_proof(h.control))
+    h.old.terminate.assert_not_called()
+
+
+def test_queue_receipt_accepted_without_retaining_payload(harness, transport):
+    h = harness
+    h.control.launch = Launch.snapshot(["NODE", "BRIDGE", "--owner-policy", h.control.launch.policy.original, "--queue-archive", "/SYNTHETIC_ARCHIVE"], {}, 0o077)
+    receipt = dict(state="preserving_only", durable=True, records=1, bytes=1,
+                   chain_sha256="a"*64, transport_enabled=False, replay_enabled=False)
+    h.control.authenticate.return_value = (True, dict(scriptHash=SOURCE,
+        ownerPolicyHash=h.control.launch.policy.digest, queueArchive=receipt))
+    run(require_queue_proof(h.control))
+    assert h.control.queue_receipt == receipt
+    assert h.control.queue_receipt is not receipt
+
+
+def test_real_queue_gate_stops_only_after_receipt_and_never_releases(harness, transport):
+    h = harness
+    h.control.launch = Launch.snapshot(["NODE", "BRIDGE", "--owner-policy", h.control.launch.policy.original,
+                                       "--queue-archive", "/SYNTHETIC_ARCHIVE"], {}, 0o077)
+    h.control.queue_proof = require_queue_proof
+    receipt = dict(state="preserving_only", durable=True, records=1, bytes=1,
+                   chain_sha256="a"*64, transport_enabled=False, replay_enabled=False)
+    h.control.authenticate.return_value = (True, dict(scriptHash=SOURCE,
+        ownerPolicyHash=h.control.launch.policy.digest, queueArchive=receipt))
+    held(h)
+    assert h.control.queue_receipt == receipt
+    h.owner._terminate_bridge.assert_called_once_with(force=False)
+    with pytest.raises(MaintenanceDenied):
+        run(h.control._release())
+
+
+@pytest.mark.parametrize("health", [None, [], {}, {"queueArchive":None}])
+def test_malformed_health_is_denied(harness, transport, health):
+    h = harness
+    h.control.launch = Launch.snapshot(["NODE", "BRIDGE", "--owner-policy", h.control.launch.policy.original,
+                                       "--queue-archive", "/SYNTHETIC_ARCHIVE"], {}, 0o077)
+    h.control.authenticate.return_value = (True, health)
+    with pytest.raises(MaintenanceDenied):
+        run(require_queue_proof(h.control))
+
+
+def test_queue_receipt_rechecks_policy_after_last_wait(harness, transport):
+    h = harness
+    h.control.launch = Launch.snapshot(["NODE", "BRIDGE", "--owner-policy", h.control.launch.policy.original, "--queue-archive", "/SYNTHETIC_ARCHIVE"], {}, 0o077)
+    async def invalidate(*args):
+        Path(h.control.launch.policy.original).write_text("CHANGED")
+        return True, {}
+    h.control.authenticate.side_effect = invalidate
+    with pytest.raises(MaintenanceDenied):
+        run(require_queue_proof(h.control))
+    h.old.terminate.assert_not_called()
 
 
 def test_launch_owns_immutable_snapshot():
