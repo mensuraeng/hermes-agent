@@ -30,11 +30,61 @@ copiar apenas a bridge ou apenas o adapter produz versão incompatível/NO-GO.
 `queue_archive.js` oferece log de eventos append-only, privado ao proprietário:
 diretório canônico 0700, arquivo regular 0600, mesmo UID, sem symlink/hardlink,
 limite de 32 MiB e de 256 KiB por frame. Cada frame tem sequência, hash anterior,
-snapshot JSON próprio e SHA-256. `fsync` termina antes da publicação nas filas
-`messageQueue` e `deliveryQueue`. O limite de 100 itens da fila em memória não
-apaga o histórico durável. Arquivo incompleto, adulterado, permissivo, trocado,
-lotado ou alterado por outro escritor invalida a prova; nunca é truncado nem
-reparado automaticamente. Não há replay, envio ou reconciliação automática.
+snapshot JSON próprio e SHA-256. A cadeia sozinha não prova retenção da cauda
+entre execuções. Um segundo log privado, `queue-archive.commits`, registra o
+último estado aceito (sequência, tamanho e hash), incluindo compromisso inicial
+vazio. A abertura compara ambos integralmente; remoção de um, vários ou todos
+os registros do arquivo de eventos diverge do compromisso e é recusada.
+Um arquivo legado sem compromisso não é adotado automaticamente.
+
+Protocolo por evento, antes de publicar nas filas `messageQueue` e `deliveryQueue`:
+
+1. Criar marcador exclusivo `queue-archive.pending`, escrever o estado pretendido,
+   sincronizar o marcador e depois o diretório.
+2. Gravar o evento completo e sincronizar o arquivo de eventos.
+3. Acrescentar o compromisso ao segundo log, sincronizá-lo e depois o diretório.
+4. Remover apenas o marcador transitório e sincronizar novamente o diretório.
+   Só então concluir `append` e permitir publicação em memória.
+
+Qualquer marcador restante impede abertura e exige reconciliação explícita;
+nenhum histórico é truncado, apagado ou reparado na falha. Interrupção depois
+do compromisso durável, mas antes da confirmação ao chamador, pode deixar um
+evento completo no arquivo sem publicação em memória. Não se faz retry/replay
+automático. Se o marcador reaparecer após crash, a abertura recusa por cautela.
+Os testes são de falhas injetadas, não de energia/disco físico. Uma alteração
+coordenada maliciosa dos dois logs e metadados pelo mesmo UID não é detectável
+por esta referência local; não se afirma proteção contra rollback do volume.
+
+O limite de 100 itens em memória não apaga os logs. Arquivo incompleto,
+adulterado, permissivo, trocado, lotado ou divergente do compromisso invalida a
+prova. Não há replay, envio ou reconciliação automática.
+
+## Escritor único e recuperação
+
+`queue-archive.writer` é criado exclusivamente antes de abrir os logs e mantido
+por toda a vida da instância. Contém PID e nonce privados; uma segunda abertura
+é recusada antes de aceitar eventos, inclusive entre processos. O fechamento
+normal fecha os logs e libera somente a própria trava, com conferência de inode.
+A morte inesperada deixa a trava e bloqueia a próxima abertura; não há expiração,
+roubo automático, limpeza por timeout ou inferência de morte por idade.
+O bootstrap não instala limpeza automática de trava em sinais: o término do
+processo pelo hold também pode deixá-la. Uma próxima abertura exige recuperação
+certificada, não apenas respawn; isso permanece gate do roteiro e da janela.
+
+`recoverArchiveWriter` é uma interface offline, não exposta pelo bootstrap,
+HTTP, consumidor ou retry. Exige confirmação explícita de autorização, a
+identidade exata da trava e prova de PID inexistente. PID vivo, PID reutilizado,
+permissão insuficiente ou identidade divergente recusam recuperação. Uma trava
+de recuperação exclusiva bloqueia novos escritores; a trava antiga vai para
+quarentena com nonce, mantendo o registro anterior. Os dois logs não são
+alterados. Trava parcial, marcador pendente ou compromisso divergente continuam
+exigindo reconciliação separada. Morte durante a própria recuperação deixa
+NO-GO para intervenção certificada; não é reparada automaticamente.
+
+Essa interface não é um comando operacional certificado nem uma concessão de
+alçada. Sua eventual execução depende de autorização e procedimento do Leonard;
+não foi executada em arquivos reais. No teste, mata-se somente um subprocesso
+sintético dono de fixture temporária, sem serviço, gateway ou bridge.
 
 O modo exige configuração explícita `queue_archive_directory`, política válida
 e manutenção habilitada. Desde o bootstrap, um fence fecha todas as rotas
@@ -97,3 +147,27 @@ revalidação de política depois da espera, configuração explícita e altera�
 fingerprint quando o helper muda ou falta. Os testes existentes de manutenção,
 watcher, reconnect e falha de gateway permanecem parte do gate da composição.
 Nenhum teste abre servidor, inicia bridge ou chama provedor.
+
+Correção dos dois achados altos do PR #7: as contraprovas de truncamento de
+registros completos e segunda abertura falharam antes da correção (RED).
+Depois passaram (GREEN), com testes adicionais para as oito etapas anteriores
+à remoção do marcador (exceção injetada e saída abrupta de subprocesso em cada
+etapa), duas etapas posteriores ao compromisso durável,
+compromisso ausente/adulterado, disputa de dois processos reais, morte do dono,
+recuperação sem autorização/identidade correta, recusa de recuperação de dono
+vivo e recuperação explícita de dono morto preservando os bytes dos dois logs.
+Não se deduz exclusão real de um teste sequencial de instâncias desatualizadas.
+
+A revisão independente também executou `test_whatsapp_connect.py`: **13 sucessos,
+oito falhas e cinco skips**, com as mesmas oito falhas na base `4165834`.
+O validador de política rejeita o `MagicMock` das fixtures. É falha preexistente,
+não atribuída a este delta; essa suíte adicional **não está verde**. Os testes
+verdes de manutenção/reconnect citados acima não substituem esse resultado.
+
+Validação desta correção: 20 testes Node, 167 testes Python em sete arquivos, contrato sintético
+entre repositórios, node --check, py_compile, bash -n, gate crítico e diff --check
+passaram. O `scripts/check --base 4165834` integral ficou **BLOCKED**: exige
+ruff 0.15.22 e só há 0.15.10 disponível no ambiente consultado. A tentativa foi
+offline, terminou com código 2 antes dos checks; nenhuma ferramenta foi instalada
+e não se afirma lint integral verde. Gitleaks 8.30.1 usa redação integral e os deltas
+`fc51347..HEAD` e `4165834..HEAD`, sem scan integral declarado como limpo.
