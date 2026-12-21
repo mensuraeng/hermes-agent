@@ -508,6 +508,10 @@ class _PollingStallError(RuntimeError):
 
 
 class TelegramAdapter(BasePlatformAdapter):
+    # Only the fenced TESTE branch implements this contract; ordinary sends do not.
+    from cron.alert_probe.delivery import CONTRACT as _probe_contract
+    cron_alert_probe_contracts = {"telegram": _probe_contract}
+
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
@@ -3711,6 +3715,9 @@ class TelegramAdapter(BasePlatformAdapter):
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         """Send a message to a Telegram chat."""
+        if metadata and "cron_probe_id" in metadata:
+            from cron.alert_probe.telegram_once import send_probe
+            return await send_probe(self, chat_id, content, reply_to, metadata)
         if not self._bot:
             live = self._replacement_telegram_adapter()
             if live is not None:

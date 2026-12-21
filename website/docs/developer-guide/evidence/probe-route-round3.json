@@ -1,0 +1,64 @@
+{
+  "observed_at": "2026-12-21T18:58:00.255013+00:00",
+  "job_id": "a990438df230",
+  "installed_head": "f00d0df125db6873dd3fc11807d06f2e1e1cb2c2",
+  "jobs_config_sha256": "b666572d000705ca8b180c0d30ff0470221db043aa69104e66f43467ce0fdc10",
+  "gateway_config_sha256": "85c2266e7258a98fdf2e40e7c7496a18d9f7ba85b0a68ddde62452da93cafd20",
+  "script_matches_watchdog": true,
+  "normal_selector_origin": true,
+  "failure_selector_origin": true,
+  "same_configured_target": true,
+  "logical_platform": "telegram",
+  "positive_private_chat_shape": true,
+  "thread_absent": true,
+  "origin_user_present": true,
+  "origin_scope_present": false,
+  "native_or_relay_loaded": "unproved: no live process or gateway introspection",
+  "human_recipient_identity": "Leonard must attest privately; not inferred from numeric shape",
+  "go": false,
+  "source_evidence": [
+    {
+      "file": "cron/scheduler_delivery.py",
+      "sha256": "67001a9a2b3b8ad6a0ebbd0e997cb4bd9bc2a0df9657a7f88ef8acd3bac8d48f",
+      "functions": {
+        "_resolve_origin": 91,
+        "_resolve_single_delivery_target": 650,
+        "_delivery_lane_value": 942,
+        "_resolve_delivery_targets": 968,
+        "_resolve_target_transport": 1205,
+        "_live_route_metadata": 1286
+      }
+    },
+    {
+      "file": "gateway/delivery.py",
+      "sha256": "f02c5664cf5016dccb8f30c085a042cb7954c530e4e5c5bb9de513b3406a5c01",
+      "functions": {
+        "resolve_delivery_transport": 66,
+        "_deliver_to_platform": 300
+      }
+    },
+    {
+      "file": "plugins/platforms/telegram/adapter.py",
+      "sha256": "50a37cf44609fc5fa4570c64a9f5e84605fecb018750be0866b495a6c23be424",
+      "functions": {
+        "send": 3358,
+        "_send_text_locked": 3384,
+        "_send_chunks": 3423
+      }
+    },
+    {
+      "file": "plugins/platforms/telegram/telegram_network.py",
+      "sha256": "75b106ad72c383cdbc2fa847bfe7a14509f25bac90f6e7f0610ba6f3e9098c01",
+      "functions": {
+        "handle_async_request": 327
+      }
+    },
+    {
+      "file": "scripts/mail_realtime_watchdog.py",
+      "sha256": "d076ffdab0d5f8501c567f4d40ead6fa8eab0fc88f7217f86e671f8f64136cd4",
+      "functions": {
+        "main": 210
+      }
+    }
+  ]
+}
