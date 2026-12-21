@@ -73,6 +73,8 @@ def _make_adapter():
     # connect() may probe for an existing bridge before spawning the mocked one.
     # Keep that transport synthetic too, including when the fixture is corrected.
     adapter._probe_bridge_health = AsyncMock(side_effect=OSError("synthetic probe unavailable"))
+    # This connect fixture owns a synthetic free port; never enumerate host listeners.
+    adapter._unidentified_holder_remains = AsyncMock(return_value=False)
     return adapter
 
 
