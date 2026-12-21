@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -181,5 +181,22 @@ test('authenticated surface is explicit, private, alias scoped and disabled by d
     symlinkSync(file, join(dir, 'link'));
     assert.throws(() => loadOwnerPolicy(join(dir, 'link')));
     assert.equal(loadOwnerPolicy(''), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test('pinned policy bytes reject changed scope even with a valid policy', () => {
+  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), 'owner-policy-pinned-'));
+  try {
+    const file = join(dir, 'policy.json');
+    const bytes = JSON.stringify(f.policy);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    writeFileSync(file, bytes, { mode: 0o600 });
+    assert.deepEqual(loadOwnerPolicy(file, hash), f.policy);
+    writeFileSync(file, JSON.stringify({ ...f.policy, chats: { ...f.policy.chats, NEW_SCOPE: 'SYNTHETIC_B@s.whatsapp.net' } }));
+    assert.throws(() => loadOwnerPolicy(file, hash));
+    assert.throws(() => loadOwnerPolicy(file, 'invalid'));
+    assert.throws(() => loadOwnerPolicy('', hash));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

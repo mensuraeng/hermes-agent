@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { openSync, closeSync, fstatSync, readFileSync, constants } from 'node:fs';
 
 const ALIAS = /^[A-Z_]{1,64}$/;
@@ -12,15 +12,23 @@ export function identityCommitment(secret, identity) {
 }
 
 // Only an explicitly selected, private non-secret policy may enable this surface.
-export function loadOwnerPolicy(filename) {
-  if (!filename) return null;
+export function loadOwnerPolicy(filename, expectedHash = '') {
+  if (!filename) {
+    if (expectedHash) throw new Error('owner_policy_invalid');
+    return null;
+  }
   const fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) || st.size > 16384) {
       throw new Error('owner_policy_invalid');
     }
-    return JSON.parse(readFileSync(fd, 'utf8'));
+    const bytes = readFileSync(fd);
+    if (expectedHash && (!HEX.test(expectedHash)
+        || createHash('sha256').update(bytes).digest('hex') !== expectedHash)) {
+      throw new Error('owner_policy_invalid');
+    }
+    return JSON.parse(bytes.toString('utf8'));
   } finally {
     closeSync(fd);
   }
