@@ -1,0 +1,30 @@
+{
+  "installed_head": "f00d0df125db6873dd3fc11807d06f2e1e1cb2c2",
+  "installed_interfaces": {
+    "plugins/platforms/telegram/adapter.py:TelegramAdapter.send": "self, chat_id: str, content: str, reply_to: Optional[str]=None, metadata: Optional[dict[str, Any]]=None",
+    "plugins/platforms/telegram/telegram_network.py:TelegramFallbackTransport.__init__": "self, fallback_ips: Iterable[str], *, connect_budget: Optional[float]=None, **transport_kwargs",
+    "plugins/platforms/telegram/telegram_network.py:TelegramFallbackTransport.handle_async_request": "self, request: httpx.Request",
+    "cron/scheduler_delivery.py:._resolve_target_transport": "job: dict, platform, platform_name: str, target: dict, adapters, config",
+    "cron/scheduler_delivery.py:._live_route_metadata": "t: _TargetDelivery",
+    "gateway/delivery.py:DeliveryRouter._deliver_to_platform": "self, target: DeliveryTarget, content: str, metadata: Optional[dict[str, Any]], transport: Optional[DeliveryTransport]=None"
+  },
+  "candidate_base_interfaces": {
+    "plugins/platforms/telegram/adapter.py:TelegramAdapter.send": "self, chat_id: str, content: str, reply_to: Optional[str]=None, metadata: Optional[Dict[str, Any]]=None",
+    "plugins/platforms/telegram/telegram_network.py:TelegramFallbackTransport.__init__": "self, fallback_ips: Iterable[str], **transport_kwargs",
+    "plugins/platforms/telegram/telegram_network.py:TelegramFallbackTransport.handle_async_request": "self, request: httpx.Request",
+    "cron/scheduler_delivery.py:._resolve_target_transport": "job: dict, platform, platform_name: str, target: dict, adapters, config",
+    "cron/scheduler_delivery.py:._live_route_metadata": "t: _TargetDelivery",
+    "gateway/delivery.py:DeliveryRouter._deliver_to_platform": "self, target: DeliveryTarget, content: str, metadata: Optional[Dict[str, Any]], transport: Optional[DeliveryTransport]=None"
+  },
+  "harness_interfaces": {
+    "plugins/platforms/telegram/adapter.py:TelegramAdapter.send": "self, chat_id: str, content: str, reply_to: Optional[str]=None, metadata: Optional[dict[str, Any]]=None",
+    "plugins/platforms/telegram/telegram_network.py:TelegramFallbackTransport.__init__": "self, fallback_ips: Iterable[str], *, connect_budget: Optional[float]=None, **transport_kwargs",
+    "plugins/platforms/telegram/telegram_network.py:TelegramFallbackTransport.handle_async_request": "self, request: httpx.Request",
+    "cron/scheduler_delivery.py:._resolve_target_transport": "job: dict, platform, platform_name: str, target: dict, adapters, config",
+    "cron/scheduler_delivery.py:._live_route_metadata": "t: _TargetDelivery",
+    "gateway/delivery.py:DeliveryRouter._deliver_to_platform": "self, target: DeliveryTarget, content: str, metadata: Optional[dict[str, Any]], transport: Optional[DeliveryTransport]=None"
+  },
+  "runtime_interfaces_preserved": true,
+  "test_only_change": "omit pytest_unconfigure process reaper; retain remaining guards",
+  "production_execution": false
+}

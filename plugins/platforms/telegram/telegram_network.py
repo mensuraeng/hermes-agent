@@ -71,6 +71,8 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
 
     # Bound every pool: httpx's 100-connection default × (wedged endpoint + seed IPs) can outgrow the fd limit.
     # See #63311.
+    cron_alert_probe_network_contract = 1
+
     _POOL_LIMITS = httpx.Limits(max_connections=8, max_keepalive_connections=4)
 
     def __init__(self, fallback_ips: Iterable[str], **transport_kwargs):
@@ -139,6 +141,9 @@ class TelegramFallbackTransport(httpx.AsyncBaseTransport):
         return order
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        from cron.alert_probe.telegram_once import active_attempt, strict_request
+        if active_attempt() is not None:
+            return await strict_request(self, request)
         if request.url.host != _TELEGRAM_API_HOST or not self._fallback_ips:
             return await self._primary.handle_async_request(request)
         last_error: Exception | None = None

@@ -1,0 +1,29 @@
+diff --git a/cron/scheduler_delivery.py b/cron/scheduler_delivery.py
+index 37258be129..7d46c2f553 100644
+--- a/cron/scheduler_delivery.py
++++ b/cron/scheduler_delivery.py
+@@ -1821,0 +1822,3 @@ def _deliver_result(
++    if "_alert_probe" in job:
++        from cron.alert_probe.delivery import deliver_queued
++        return deliver_queued(job, content, adapters, loop, for_failure=for_failure)
+diff --git a/hermes_cli/cron.py b/hermes_cli/cron.py
+index 87dde757b0..6a1f72fca7 100644
+--- a/hermes_cli/cron.py
++++ b/hermes_cli/cron.py
+@@ -1019,0 +1020,5 @@ def cron_cancel(args) -> int:
++def _cron_probe_alert(args):
++    from cron.alert_probe.cli import command
++    return command(args)
++
++
+@@ -1020,0 +1026 @@ _CRON_SUBCOMMANDS = {
++    "probe-alert": _cron_probe_alert,
+diff --git a/hermes_cli/subcommands/cron.py b/hermes_cli/subcommands/cron.py
+index c5c17f390e..e85e61ed60 100644
+--- a/hermes_cli/subcommands/cron.py
++++ b/hermes_cli/subcommands/cron.py
+@@ -44,0 +45,2 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
++    from cron.alert_probe.cli import add_parser as add_probe_parser
++
+@@ -47,0 +50 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
++    add_probe_parser(cron_subparsers)
