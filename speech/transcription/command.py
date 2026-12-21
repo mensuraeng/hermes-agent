@@ -128,8 +128,9 @@ def _transcribe_command_stt(
     except subprocess.TimeoutExpired:
         return fail(f"STT command provider '{provider_name}' timed out after {timeout:g}s")
     except subprocess.CalledProcessError as exc:
-        return fail(
-            f"STT command provider '{provider_name}' exited with code {exc.returncode}: {command_failure_detail(exc)}"
+        return _error_result(
+            f"STT command provider '{provider_name}' exited with code {exc.returncode}: {command_failure_detail(exc)}",
+            returncode=exc.returncode, provider=provider_name,
         )
     except (RuntimeError, ValueError) as exc:  # ValueError: placeholder unsafe for cmd.exe
         return fail(str(exc))
@@ -178,7 +179,7 @@ def _dispatch_to_plugin_provider(
             _ensure_plugins_discovered(force=True)
             plugin_provider = get_provider(key)
     except Exception as exc:
-        logger.debug("STT plugin dispatch skipped (discovery failed): %s", exc)
+        logger.debug("STT plugin dispatch skipped (discovery failed): %s", type(exc).__name__)
         return None
     if plugin_provider is None:
         return None
@@ -188,7 +189,7 @@ def _dispatch_to_plugin_provider(
         available = plugin_provider.is_available()
     except Exception as exc:
         logger.warning(
-            "STT plugin provider '%s' is_available() raised: %s — treating as unavailable", key, exc, exc_info=True,
+            "STT plugin provider '%s' is_available() raised: %s — treating as unavailable", key, type(exc).__name__,
         )
         available = False
     if not available:
@@ -203,7 +204,7 @@ def _dispatch_to_plugin_provider(
     try:
         result = plugin_provider.transcribe(file_path, model=model, language=language, **extra_kwargs)
     except Exception as exc:
-        logger.warning("STT plugin provider '%s' raised: %s", key, exc, exc_info=True)
+        logger.warning("STT plugin provider '%s' raised: %s", key, type(exc).__name__)
         return _error_result(f"STT plugin '{key}' raised: {exc}", provider=key)
     if not isinstance(result, dict):
         return _error_result(f"STT plugin '{key}' returned a non-dict result", provider=key)
@@ -274,5 +275,5 @@ def _apply_pre_transcription_hook(
             prompt = overrides["prompt"] or None
         return overrides.get("model", model), overrides.get("language") or None, prompt
     except Exception as _hook_err:
-        logger.debug("pre_transcription hook error: %s", _hook_err)
+        logger.debug("pre_transcription hook error: %s", type(_hook_err).__name__)
         return model, None, prompt

@@ -1,14 +1,14 @@
 """
-Tests for #24870 — Telegram: audio file attachments must NOT be routed to STT.
+Legacy attachment routing for #24870 remains the default until file STT is enabled.
 
 Telegram distinguishes three kinds of audio payloads:
   - message.voice  → Opus/OGG voice message  → STT pipeline
-  - message.audio  → audio file attachment   → file path note, NOT STT
-  - message.document (audio mime) → generic file route
+  - message.audio  → audio file attachment   → file path note when opted out
+  - message.document (audio mime) → generic file route when opted out
 
 These tests confirm that:
   1. MessageType.VOICE events still flow through the STT pipeline.
-  2. MessageType.AUDIO events bypass STT and get a file-path context note instead.
+  2. Opted-out MessageType.AUDIO events retain a file-path context note.
   3. Mixed media lists (voice + audio) split correctly.
 """
 
@@ -25,6 +25,7 @@ from gateway.session import SessionSource
 def _make_runner(stt_enabled: bool = True) -> GatewayRunner:
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = GatewayConfig(stt_enabled=stt_enabled)
+    runner.config.stt_transcribe_audio_files = False
     runner.adapters = {}
     runner._model = "test-model"
     runner._base_url = ""

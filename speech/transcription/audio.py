@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 from utils import is_truthy_value
+from speech.transcription.deadline import remaining
 from speech.transcription.settings import (
     COMMON_LOCAL_BIN_DIRS, LOCAL_NATIVE_AUDIO_FORMATS, MAX_FILE_SIZE, SUPPORTED_FORMATS,
     _config_number, _error_result, _lazy_ensure_quietly, _process_error_detail)
@@ -45,7 +46,7 @@ def _run_quiet(command: list, *, timeout: float, env: Optional[dict] = None) -> 
     """``subprocess.run`` for STT helper binaries: checked, captured, utf-8 text, no stdin, hidden window."""
     return subprocess.run(
         command, check=True, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=timeout,
+        encoding="utf-8", errors="replace", timeout=remaining(timeout),
         stdin=subprocess.DEVNULL, env=env, creationflags=windows_hide_flags())
 
 
@@ -74,10 +75,10 @@ def _transcode_audio_for_stt(file_path: str, work_dir: str) -> tuple[Optional[st
         return converted_path, None
     except subprocess.CalledProcessError as exc:
         details = _process_error_detail(exc)
-        logger.error("ffmpeg STT transcode failed for %s: %s", file_path, details)
+        logger.error("ffmpeg STT error=%s exit=%d", type(exc).__name__, exc.returncode)
         return None, f"failed to transcode audio for the STT API: {details}"
     except Exception as exc:
-        logger.error("unexpected STT transcode failure for %s: %s", file_path, exc, exc_info=True)
+        logger.error("unexpected STT transcode failure for %s: %s", file_path, type(exc).__name__)
         return None, f"failed to transcode audio for the STT API: {exc}"
 
 
@@ -136,7 +137,7 @@ def _prepare_audio_for_transcription(file_path: str) -> tuple[Optional[str], Opt
         return converted_path, temp_dir, None
     except Exception as exc:
         shutil.rmtree(temp_dir, ignore_errors=True)
-        logger.error("Failed to convert .silk audio %s: %s", file_path, exc, exc_info=True)
+        logger.error("Failed to convert .silk audio %s: %s", file_path, type(exc).__name__)
         return None, None, _error_result(f"Failed to convert .silk audio for transcription: {exc}")
 
 
@@ -157,7 +158,7 @@ def _prepare_local_audio(file_path: str, work_dir: str) -> tuple[Optional[str], 
         return None, "Audio conversion for local STT timed out"
     except subprocess.CalledProcessError as e:
         details = _process_error_detail(e)
-        logger.error("ffmpeg conversion failed for %s: %s", file_path, details)
+        logger.error("ffmpeg conversion error=%s exit=%d", type(e).__name__, e.returncode)
         return None, f"Failed to convert audio for local STT: {details}"
 
 
@@ -176,7 +177,7 @@ def _convert_caf_to_wav(file_path: str, work_dir: str) -> Optional[str]:
             _run_quiet(command, timeout=300)
             return wav_path
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.warning("%s CAF to WAV failed for %s: %s", label, file_path, e)
+            logger.warning("%s CAF to WAV failed for %s: %s", label, file_path, type(e).__name__)
     return None
 
 
@@ -272,7 +273,7 @@ def _trim_silence_for_cloud_stt(file_path: str, stt_config: dict[str, Any]) -> O
         keep_result = True
         return trimmed_path
     except Exception as exc:
-        logger.debug("Cloud STT silence trim failed for %s: %s", file_path, exc)
+        logger.debug("Cloud STT silence trim failed for %s: %s", file_path, type(exc).__name__)
         return None
     finally:
         if not keep_result:

@@ -2050,7 +2050,7 @@ from gateway.platforms.base import (
     _reply_anchor_for_event,
     _terminal_sentinel_start,
 )
-from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.event import MessageEvent, MessageType, attachment_message_type
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT,
     DEFAULT_GATEWAY_RESTART_AFTER_TURN_TIMEOUT,
@@ -2329,7 +2329,7 @@ def _event_media_kind_is(event, index: int, mime_prefix: str, fallback_types: fr
     mtype = _event_media_type_at(event, index)
     if mtype:
         return mtype.startswith(mime_prefix)
-    return getattr(event, "message_type", None) in fallback_types
+    return attachment_message_type(event, index) in fallback_types
 
 
 def _event_media_is_image(event, index: int) -> bool:
@@ -2342,7 +2342,7 @@ def _event_media_is_audio(event, index: int) -> bool:
 
 def _event_media_is_stt_input(event, index: int) -> bool:
     """Audio entering auto-STT; a VOICE message's photo/PDF never does (unknown/octet-stream MIME follows VOICE)."""
-    mtype, mime = getattr(event, "message_type", None), _event_media_type_at(event, index).lower()
+    mtype, mime = attachment_message_type(event, index), _event_media_type_at(event, index).lower()
     if mtype in {MessageType.AUDIO, MessageType.DOCUMENT}:
         return False
     return mime.startswith("audio/") or (mtype == MessageType.VOICE and mime in {"", "application/octet-stream"})

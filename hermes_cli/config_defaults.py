@@ -1134,9 +1134,10 @@ DEFAULT_CONFIG = {
             # optional "base_url" key overrides DEEPINFRA_BASE_URL for TTS only
         },
     },
-
     "stt": {
         "enabled": True,
+        "audio_file_timeout_seconds": 120,
+        "transcribe_audio_files": False,  # Telegram files, verified duration <= 15 minutes
         # Echo the raw transcript of gateway voice messages back as a 🎙️ message.
         "echo_transcripts": True,
         # No seeded "provider" (a stored value is an explicit pick; unset = autodetect): local | groq |

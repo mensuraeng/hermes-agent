@@ -21,6 +21,7 @@ from pathlib import Path
 
 from agent.i18n import t
 from gateway.config import Platform
+from gateway.inbound_audio_files import file_stt_enabled, is_audio_file
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.run_busy import approval_input_words
@@ -1520,22 +1521,24 @@ class GatewayInboundMixin(
 
     @staticmethod
     def _classify_inbound_media(
-        event: MessageEvent, pending_stt_prepared: bool
+        event: MessageEvent, pending_stt_prepared: bool, runner=None
     ) -> tuple[list, list, list, list]:
         """Split ``event.media_urls`` into (image, STT-voice, audio-file, video) paths. Per-attachment
         MIME wins over the message-level type (a document sent alongside an image must not be routed
-        as an image). MessageType.AUDIO / mixed DOCUMENT audio is a file attachment, never STT."""
+        as an image). Telegram file audio opts into the same STT path as voice."""
         from gateway.run import _event_media_is_audio, _event_media_is_image, _event_media_is_stt_input
         image_paths, audio_paths, audio_file_paths, video_paths = [], [], [], []
         for i, path in enumerate(event.media_urls or []):
             mtype = event.media_types[i] if i < len(event.media_types) else ""
             if _event_media_is_image(event, i):
                 image_paths.append(path)
-            if _event_media_is_audio(event, i):
-                if event.message_type in {MessageType.AUDIO, MessageType.DOCUMENT}:
+            file_stt = file_stt_enabled(runner) and is_audio_file(event, i)
+            if _event_media_is_audio(event, i) or file_stt:
+                if file_stt or _event_media_is_stt_input(event, i):
+                    if not pending_stt_prepared:
+                        audio_paths.append(path)
+                else:
                     audio_file_paths.append(path)
-                elif not pending_stt_prepared and _event_media_is_stt_input(event, i):
-                    audio_paths.append(path)
             if mtype.startswith("video/") or (not mtype and event.message_type == MessageType.VIDEO):
                 video_paths.append(path)
         return image_paths, audio_paths, audio_file_paths, video_paths
@@ -1588,12 +1591,12 @@ class GatewayInboundMixin(
                 result = await adapter.send(
                     source.chat_id, t("gateway.voice.transcript_echo_short", text=tx), metadata=metadata)
             except Exception as echo_exc:
-                logger.debug("%s echo failed (non-fatal): %s", log_context, echo_exc)
+                logger.debug("%s echo failed (non-fatal): %s", log_context, type(echo_exc).__name__)
                 continue
             if getattr(result, "success", False):
                 accepted += 1
             else:
-                logger.debug("%s echo refused: %s", log_context, getattr(result, "error", None))
+                logger.debug("%s echo refused", log_context)
         return accepted
 
     @staticmethod
@@ -1797,7 +1800,7 @@ class GatewayInboundMixin(
         self._consume_pending_native_image_paths(session_key)
 
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
-        image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
+        image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared, runner=self)
         if image_paths:
             message_text = await self._enrich_inbound_images(source, session_key, message_text, image_paths)
         if audio_paths:

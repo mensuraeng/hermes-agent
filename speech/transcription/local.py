@@ -18,6 +18,8 @@ import importlib.util as _ilu
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from speech.command_provider import run_command_provider
+from speech.transcription.deadline import deadline
 from speech.transcription.audio import _find_whisper_binary, _prepare_local_audio, _run_quiet
 from speech.transcription.settings import (
     DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_STT_LANGUAGE, GROQ_MODELS, LOCAL_STT_COMMAND_ENV, RETIRED_GROQ_MODELS,
@@ -321,11 +323,13 @@ def _transcribe_local_command(
             command = command_template.format(
                 input_path=shlex.quote(prepared_input), output_dir=shlex.quote(output_dir),
                 language=shlex.quote(language), model=shlex.quote(normalized_model))
-            # Scrub Hermes secrets from the child env (same policy as _run_command_stt).
-            # Scrub Hermes secrets from the child env (sibling path to #56332 / _run_command_stt — this
-            # local-whisper path previously inherited the full process environment).
-            from terminal_backends.local import hermes_subprocess_env
-            _run_quiet(shlex.split(command), timeout=300, env=hermes_subprocess_env(inherit_credentials=False))
+            # Under a file deadline own the entire process tree, including wrapper scripts.
+            argv = shlex.split(command)
+            if deadline.get() is not None:
+                run_command_provider(argv, timeout=300)
+            else:
+                from terminal_backends.local import hermes_subprocess_env
+                _run_quiet(argv, timeout=300, env=hermes_subprocess_env(inherit_credentials=False))
             txt_files = sorted(Path(output_dir).glob("*.txt"))
             if not txt_files:
                 return _error_result("Local STT command completed but did not produce a .txt transcript")
@@ -337,8 +341,8 @@ def _transcribe_local_command(
         return _error_result(f"Invalid {LOCAL_STT_COMMAND_ENV} template, missing placeholder: {e}")
     except subprocess.CalledProcessError as e:
         details = _process_error_detail(e)
-        logger.error("Local STT command failed for %s: %s", file_path, details)
-        return _error_result(f"Local STT failed: {details}")
+        logger.error("Local STT command error=%s exit=%d", type(e).__name__, e.returncode)
+        return _error_result(f"Local STT failed: {details}", returncode=e.returncode)
     except Exception as e:
-        logger.error("Unexpected error during local command transcription: %s", e, exc_info=True)
+        logger.error("Unexpected error during local command transcription: %s", type(e).__name__)
         return _error_result(f"Local transcription failed: {e}")
