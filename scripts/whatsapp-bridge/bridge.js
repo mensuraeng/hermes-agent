@@ -36,6 +36,9 @@ import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, 
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
+import {
+  createTrustedOwner, loadOwnerPolicy, mountTrustedOwner, enqueueOwnerMessage, createSocketCallbacks,
+} from './trusted_owner.js';
 import { makeAuditors } from './readonly_audit_local.js';
 import {
   addMentions,
@@ -123,7 +126,7 @@ try {
   // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
   const entryPath = fileURLToPath(import.meta.url);
   const digest = createHash('sha256');
-  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js')]) {
+  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js'), path.join(path.dirname(entryPath), 'trusted_owner.js')]) {
     digest.update(path.basename(sourcePath));
     digest.update('\0');
     digest.update(readFileSync(sourcePath));
@@ -357,7 +360,7 @@ function logPollUpdateDiagnostic({ sourcePath, pollId, pollCreation, pollUpdates
   } catch {}
 }
 
-function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
+function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }, sourceSocket) {
   const chatId = normalizeWhatsAppId(key?.remoteJid || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.remoteJid || '');
   const senderId = normalizeWhatsAppId(
     key?.participant
@@ -411,7 +414,7 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
     botIds: [],
     timestamp: Math.floor(Date.now() / 1000),
   };
-  messageQueue.push(event);
+  enqueueOwnerMessage(messageQueue, event, trustedOwner, sourceSocket);
   if (messageQueue.length > MAX_QUEUE_SIZE) {
     messageQueue.shift();
   }
@@ -435,6 +438,19 @@ function enqueueDeliveryStatus(args) {
 }
 
 let sock = null;
+const bindSocketCallbacks = createSocketCallbacks(() => sock);
+let ownerPolicy;
+try {
+  ownerPolicy = loadOwnerPolicy(getArg('owner-policy', ''));
+} catch {
+  console.error('owner_policy_invalid');
+  process.exit(78);
+}
+const trustedOwner = createTrustedOwner({
+  secret: BRIDGE_TOKEN,
+  policy: ownerPolicy,
+  socketState: () => ({ socket: sock, connected: connectionState === 'connected' }),
+});
 let connectionState = 'disconnected';
 
 function emitPairEvent(event) {
@@ -472,7 +488,7 @@ async function startSocket() {
   const { version } = waVersion;
   if (!PAIR_JSON) console.log(`Connecting with ${describeWaVersion()}.`);
 
-  sock = makeWASocket({
+  const intakeSocket = makeWASocket({
     ...(version ? { version } : {}),
     auth: state,
     logger,
@@ -489,10 +505,19 @@ async function startSocket() {
     },
   });
 
-  sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
+  sock = intakeSocket;
+  connectionState = 'connecting';
+  trustedOwner.reset();
+  const intake = bindSocketCallbacks(intakeSocket);
 
-  attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
-  sock.ev.on('connection.update', (update) => {
+  intake.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
+
+  attachPasskeyFlow(intakeSocket, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
+  intake.on('connection.update', (update) => {
+    if (update.connection && update.connection !== 'open') {
+      connectionState = 'disconnected';
+      trustedOwner.reset();
+    }
     if (update.passkeyRequired && passkeySigner) {
       if (!PAIR_JSON) console.log('Complete passkey verification in the browser window.');
     } else if (update.passkeyRequired && !PAIR_ONLY && (connectionState === 'connected' || state.creds.me?.id)) {
@@ -569,10 +594,10 @@ async function startSocket() {
       connectionState = 'connected';
       closeBackoff.onOpen();
       versionRefusals = 0;
-      const connectedUser = sock?.user
+      const connectedUser = intakeSocket?.user
         ? {
-            id: sock.user.id || null,
-            name: sock.user.name || sock.user.verifiedName || null,
+            id: intakeSocket.user.id || null,
+            name: intakeSocket.user.name || intakeSocket.user.verifiedName || null,
           }
         : null;
       emitPairEvent({ event: 'connected', user: connectedUser });
@@ -589,11 +614,11 @@ async function startSocket() {
     }
   });
 
-  sock.ev.on('message-receipt.update', (receipts) => {
+  intake.on('message-receipt.update', (receipts) => {
     for (const { key, receipt } of receipts || []) enqueueDeliveryStatus({ key, receipt });
   });
 
-  sock.ev.on('messages.update', async (updates) => {
+  intake.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) auditUpdateForLeonard(key, update);
     for (const { key, update } of updates || []) {
       if (update?.status !== undefined) enqueueDeliveryStatus({ key, update });
@@ -604,7 +629,7 @@ async function startSocket() {
       let pollUpdates = update.pollUpdates;
       try {
         if (pollCreation) {
-          const meId = jidNormalizedUser(sock.user?.id || 'me');
+          const meId = jidNormalizedUser(intakeSocket.user?.id || 'me');
           pollUpdates = update.pollUpdates.map(pollUpdate => (
             pollUpdateForAggregation({
               pollUpdateMessage: pollUpdate,
@@ -614,10 +639,10 @@ async function startSocket() {
               getKeyAuthor,
               meId,
               pollCreatorJids: [
-                jidNormalizedUser(sock.user?.lid || ''),
-                jidNormalizedUser(sock.user?.id || ''),
-                getKeyAuthor(pollUpdate.pollCreationMessageKey || key, jidNormalizedUser(sock.user?.lid || '')),
-                getKeyAuthor(pollUpdate.pollCreationMessageKey || key, jidNormalizedUser(sock.user?.id || '')),
+                jidNormalizedUser(intakeSocket.user?.lid || ''),
+                jidNormalizedUser(intakeSocket.user?.id || ''),
+                getKeyAuthor(pollUpdate.pollCreationMessageKey || key, jidNormalizedUser(intakeSocket.user?.lid || '')),
+                getKeyAuthor(pollUpdate.pollCreationMessageKey || key, jidNormalizedUser(intakeSocket.user?.id || '')),
               ],
               voterJids: [
                 normalizeWhatsAppId(pollUpdate.pollUpdateMessageKey?.participant || ''),
@@ -642,11 +667,11 @@ async function startSocket() {
         selectedOptions,
         aggregation,
       });
-      enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
+      enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation }, intakeSocket);
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  intake.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
     // Audit precedes every intake filter; sink failures never change routing.
@@ -659,7 +684,8 @@ async function startSocket() {
         const auditAudioDir = process.env.WHATSAPP_AUDIT_AUDIO_DIR || '';
         const content = msg?.message ? getMessageContent(msg) : null;
         if (auditAudioDir && READONLY_AUDIT_ENABLED && content?.audioMessage && !msg?.key?.fromMe && !chatId.endsWith('@g.us')) {
-          downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }).then((buffer) => {
+          downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: intakeSocket.updateMediaMessage }).then((buffer) => {
+            if (!intake.current()) return;
             mkdirSync(auditAudioDir, { recursive: true });
             const file = path.join(auditAudioDir, `${(msg.key.id || 'aud').replace(/[^A-Za-z0-9_-]/g, '')}.ogg`);
             writeFileSync(file, buffer, { mode: 0o600 });
@@ -672,8 +698,8 @@ async function startSocket() {
     if (type !== 'notify' && type !== 'append') return;
 
     const botIds = Array.from(new Set([
-      normalizeWhatsAppId(sock.user?.id),
-      normalizeWhatsAppId(sock.user?.lid),
+      normalizeWhatsAppId(intakeSocket.user?.id),
+      normalizeWhatsAppId(intakeSocket.user?.lid),
     ].filter(Boolean)));
 
     for (const msg of messages) {
@@ -749,16 +775,16 @@ async function startSocket() {
           // WhatsApp now uses LID (Linked Identity Device) format: 67427329167522@lid
           // AND classic format: 34652029134@s.whatsapp.net
           // sock.user has both: { id: "number:10@s.whatsapp.net", lid: "lid_number:10@lid" }
-          const myNumber = (sock.user?.id || '').replace(/:.*@/, '@').replace(/@.*/, '');
-          const myLid = (sock.user?.lid || '').replace(/:.*@/, '@').replace(/@.*/, '');
+          const myNumber = (intakeSocket.user?.id || '').replace(/:.*@/, '@').replace(/@.*/, '');
+          const myLid = (intakeSocket.user?.lid || '').replace(/:.*@/, '@').replace(/@.*/, '');
           const chatNumber = chatId.replace(/@.*/, '');
           const isSelfChat = (myNumber && chatNumber === myNumber) || (myLid && chatNumber === myLid);
           emitDebugEvent({
             stage: 'self_chat_check',
             matched: !!isSelfChat,
             chatId: redactWhatsAppId(chatId),
-            accountId: redactWhatsAppId(sock.user?.id),
-            accountLid: redactWhatsAppId(sock.user?.lid),
+            accountId: redactWhatsAppId(intakeSocket.user?.id),
+            accountLid: redactWhatsAppId(intakeSocket.user?.lid),
           });
           if (!isSelfChat) {
             emitDebugEvent({
@@ -827,7 +853,7 @@ async function startSocket() {
         let pollUpdates = [pollUpdateMessage];
         try {
           if (pollCreation) {
-            const meId = jidNormalizedUser(sock.user?.id || 'me');
+            const meId = jidNormalizedUser(intakeSocket.user?.id || 'me');
             const pollUpdate = pollUpdateForAggregation({
               pollUpdateMessage,
               pollUpdateMessageKey: msg.key,
@@ -836,10 +862,10 @@ async function startSocket() {
               getKeyAuthor,
               meId,
               pollCreatorJids: [
-                jidNormalizedUser(sock.user?.lid || ''),
-                jidNormalizedUser(sock.user?.id || ''),
-                getKeyAuthor(pollUpdateMessage.pollCreationMessageKey || pollKey, jidNormalizedUser(sock.user?.lid || '')),
-                getKeyAuthor(pollUpdateMessage.pollCreationMessageKey || pollKey, jidNormalizedUser(sock.user?.id || '')),
+                jidNormalizedUser(intakeSocket.user?.lid || ''),
+                jidNormalizedUser(intakeSocket.user?.id || ''),
+                getKeyAuthor(pollUpdateMessage.pollCreationMessageKey || pollKey, jidNormalizedUser(intakeSocket.user?.lid || '')),
+                getKeyAuthor(pollUpdateMessage.pollCreationMessageKey || pollKey, jidNormalizedUser(intakeSocket.user?.id || '')),
               ],
               voterJids: [
                 normalizeWhatsAppId(msg.key?.participant || ''),
@@ -870,7 +896,7 @@ async function startSocket() {
           update: { pollUpdates },
           selectedOptions,
           aggregation,
-        });
+        }, intakeSocket);
         continue;
       }
 
@@ -881,7 +907,7 @@ async function startSocket() {
         senderNumber,
         botIds,
         isGroup,
-        downloadMedia: async (mediaMsg) => downloadMediaMessage(mediaMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }),
+        downloadMedia: async (mediaMsg) => downloadMediaMessage(mediaMsg, 'buffer', {}, { logger, reuploadRequest: intakeSocket.updateMediaMessage }),
         cacheDirs: {
           image: IMAGE_CACHE_DIR,
           document: DOCUMENT_CACHE_DIR,
@@ -889,6 +915,9 @@ async function startSocket() {
         },
         lookupQuotedMedia: (quotedChatId, quotedMessageId) => quotedMediaCache.get(quotedChatId, quotedMessageId),
       });
+      // Extraction may yield across replacement, including reuse of the same
+      // socket object. An obsolete continuation must not touch either queue.
+      if (!intake.current()) return;
       event.fromOwner = fromOwner;
 
       // Ignore Hermes' own reply messages in self-chat mode to avoid loops.
@@ -926,7 +955,7 @@ async function startSocket() {
         mediaType: event.mediaType,
         mediaUrls: event.mediaUrls,
       });
-      messageQueue.push(event);
+      enqueueOwnerMessage(messageQueue, event, trustedOwner, intakeSocket);
       emitDebugEvent({
         stage: 'queued',
         chatId: redactWhatsAppId(chatId),
@@ -995,6 +1024,7 @@ app.get('/auth-proof', (req, res) => {
 // after the gate so an unauthenticated caller cannot drive the body parser.
 app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
 app.use(express.json());
+mountTrustedOwner(app, trustedOwner);
 
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {
