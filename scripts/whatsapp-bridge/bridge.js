@@ -36,6 +36,7 @@ import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, 
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
+import { createTrustedOwner, loadOwnerPolicy, mountTrustedOwner, enqueueOwnerMessage } from './trusted_owner.js';
 import { makeAuditors } from './readonly_audit_local.js';
 import {
   addMentions,
@@ -123,7 +124,7 @@ try {
   // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
   const entryPath = fileURLToPath(import.meta.url);
   const digest = createHash('sha256');
-  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js')]) {
+  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js'), path.join(path.dirname(entryPath), 'trusted_owner.js')]) {
     digest.update(path.basename(sourcePath));
     digest.update('\0');
     digest.update(readFileSync(sourcePath));
@@ -411,7 +412,7 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
     botIds: [],
     timestamp: Math.floor(Date.now() / 1000),
   };
-  messageQueue.push(event);
+  enqueueOwnerMessage(messageQueue, event, trustedOwner, sock);
   if (messageQueue.length > MAX_QUEUE_SIZE) {
     messageQueue.shift();
   }
@@ -435,6 +436,18 @@ function enqueueDeliveryStatus(args) {
 }
 
 let sock = null;
+let ownerPolicy;
+try {
+  ownerPolicy = loadOwnerPolicy(getArg('owner-policy', ''));
+} catch {
+  console.error('owner_policy_invalid');
+  process.exit(78);
+}
+const trustedOwner = createTrustedOwner({
+  secret: BRIDGE_TOKEN,
+  policy: ownerPolicy,
+  socketState: () => ({ socket: sock, connected: connectionState === 'connected' }),
+});
 let connectionState = 'disconnected';
 
 function emitPairEvent(event) {
@@ -493,6 +506,7 @@ async function startSocket() {
 
   attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
   sock.ev.on('connection.update', (update) => {
+    if (update.connection && update.connection !== 'open') trustedOwner.reset();
     if (update.passkeyRequired && passkeySigner) {
       if (!PAIR_JSON) console.log('Complete passkey verification in the browser window.');
     } else if (update.passkeyRequired && !PAIR_ONLY && (connectionState === 'connected' || state.creds.me?.id)) {
@@ -647,6 +661,7 @@ async function startSocket() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    const intakeSocket = sock;
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
     // Audit precedes every intake filter; sink failures never change routing.
@@ -926,7 +941,7 @@ async function startSocket() {
         mediaType: event.mediaType,
         mediaUrls: event.mediaUrls,
       });
-      messageQueue.push(event);
+      enqueueOwnerMessage(messageQueue, event, trustedOwner, intakeSocket);
       emitDebugEvent({
         stage: 'queued',
         chatId: redactWhatsAppId(chatId),
@@ -995,6 +1010,7 @@ app.get('/auth-proof', (req, res) => {
 // after the gate so an unauthenticated caller cannot drive the body parser.
 app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
 app.use(express.json());
+mountTrustedOwner(app, trustedOwner);
 
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {

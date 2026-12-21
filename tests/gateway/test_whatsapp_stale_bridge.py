@@ -128,6 +128,7 @@ def _setup_bridge_dir(tmp_path: Path) -> Path:
     bridge_dir.mkdir()
     (bridge_dir / "bridge.js").write_text("// current bridge code\n", encoding="utf-8")
     (bridge_dir / "bridge_auth.js").write_text("// current auth code\n", encoding="utf-8")
+    (bridge_dir / "trusted_owner.js").write_text("// current owner code\n", encoding="utf-8")
     (bridge_dir / "package.json").write_text('{"name": "bridge"}\n', encoding="utf-8")
     session_path = tmp_path / "session"
     session_path.mkdir()
@@ -150,6 +151,17 @@ def _fresh_node_modules(bridge_dir: Path) -> None:
 
 
 class TestStaleBridgeHandshake:
+
+    def test_owner_source_change_invalidates_bridge_version(self, tmp_path):
+        from plugins.platforms.whatsapp.adapter import _bridge_source_hash
+
+        bridge_dir = _setup_bridge_dir(tmp_path)
+        initial = _bridge_source_hash(bridge_dir / "bridge.js")
+        assert initial
+        (bridge_dir / "trusted_owner.js").write_text("// revised owner code\n", encoding="utf-8")
+        assert _bridge_source_hash(bridge_dir / "bridge.js") != initial
+        (bridge_dir / "trusted_owner.js").unlink()
+        assert _bridge_source_hash(bridge_dir / "bridge.js") == ""
 
 
     @pytest.mark.asyncio
