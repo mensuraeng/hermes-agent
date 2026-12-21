@@ -556,7 +556,7 @@ class TestConfigFingerprintAdoption:
             assert await self._reuse(adapter, bridge_dir / "bridge.js") is False
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("owner_policy", [None, "/SYNTHETIC_POLICY"])
+    @pytest.mark.parametrize("owner_policy", [None, "/SYNTHETIC_POLICY", "FROZEN"])
     async def test_spawn_writes_fingerprint_of_spawn_env(self, tmp_path, owner_policy):
         from plugins.platforms.whatsapp.adapter import (
             _BRIDGE_FINGERPRINT_FILE, _bridge_config_fingerprint,
@@ -568,6 +568,13 @@ class TestConfigFingerprintAdoption:
             bridge_script=str(bridge_dir / "bridge.js"),
             session_path=tmp_path / "session",
         )
+        frozen = owner_policy == "FROZEN"
+        if frozen:
+            policy = tmp_path / "synthetic-policy.json"
+            policy.write_text('{"chats":{"INITIAL":"SYNTHETIC_A"}}')
+            policy.chmod(0o600)
+            owner_policy = str(policy)
+            adapter.config.extra["bridge_maintenance_enabled"] = True
         if owner_policy is not None:
             adapter.config.extra["owner_policy"] = owner_policy
         mock_proc = MagicMock()
@@ -583,7 +590,13 @@ class TestConfigFingerprintAdoption:
              patch.object(adapter, "_acquire_platform_lock", return_value=True, create=True):
             await adapter.connect()
 
-        if owner_policy is not None:
+        if frozen:
+            snapshot = adapter._maintenance.launch.policy
+            snapshot.verify()
+            assert mock_popen.call_args.args[0][-4:] == ["--owner-policy", snapshot.copy,
+                                                        "--owner-policy-sha256", snapshot.digest]
+            assert snapshot.original == owner_policy and snapshot.copy != owner_policy
+        elif owner_policy is not None:
             assert mock_popen.call_args.args[0][-2:] == ["--owner-policy", owner_policy]
         recorded = (tmp_path / "session" / _BRIDGE_FINGERPRINT_FILE).read_text(encoding="utf-8").strip()
         assert recorded == _bridge_config_fingerprint(mock_popen.call_args.kwargs["env"], adapter._bridge_package_hash())

@@ -1047,10 +1047,15 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             bridge_env = self._bridge_env()
             argv = bridge_argv(node, bridge_path, self._bridge_port, self._session_path,
                                _wenv("WHATSAPP_MODE", "self-chat"), self.config.extra)
-            self._bridge_process = _spawn_bridge_process(argv, bridge_log_fh, bridge_env, store_umask)
+            launch = None
             if self.config.extra.get("bridge_maintenance_enabled") is True:
+                launch = Launch.snapshot(argv, bridge_env, store_umask)
+                launch.verify_policy()
+                argv = list(launch.argv)
+            self._bridge_process = _spawn_bridge_process(argv, bridge_log_fh, bridge_env, store_umask)
+            if launch is not None:
                 self._maintenance = OwnerMaintenance(
-                    self, Launch.snapshot(argv, bridge_env, store_umask), _spawn_bridge_process,
+                    self, launch, _spawn_bridge_process,
                     lambda child: _write_bridge_pidfile(self._session_path, child.pid, self._bridge_port), lambda: _bridge_source_hash(Path(self._bridge_script)),
                     _port_listener_pids, _authenticated_bridge_health)
             _write_bridge_pidfile(self._session_path, self._bridge_process.pid, self._bridge_port)
@@ -1165,35 +1170,37 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Stop the WhatsApp bridge and clean up any orphaned processes."""
         self._shutting_down = True  # flip BEFORE signalling so send()/poll loop don't report the intentional exit as fatal
-        await stop_control(self)
-        if not self._bridge_process:
-            print(f"[{self.name}] Disconnecting (external bridge left running)")
-        else:
-            try:
-                self._terminate_bridge(force=False)
-                await asyncio.sleep(1)
-                if self._bridge_process.poll() is None:
-                    self._terminate_bridge(force=True)
-                    # SIGKILL/taskkill /F still takes a moment to be visible to poll(): an in-process
-                    # restart that spawned immediately after raced the dying bridge for the port.
-                    with suppress(subprocess.TimeoutExpired):
-                        await asyncio.to_thread(self._bridge_process.wait, _SIGTERM_GRACE_S)
-            except Exception as e:
-                print(f"[{self.name}] Error stopping bridge: {e}")
-            if not _IS_WINDOWS and self._bridge_process.poll() is not None:
-                # Stopped by us; a bridge we failed to stop stays covered by the owner-death supervisor.
-                # (POSIX only: Windows has no supervised group, and its stop path stays as on main.)
-                release_process_group_once_empty(self._bridge_process.pid, timeout=0)
-        if self._bridge_process or not getattr(self, "_runtime_status_platform_key", ""):
-            _unlink_quietly(self._session_path / "bridge.pid")
-        await cancel_task(self._poll_task)
-        if self._http_session and not self._http_session.closed:
-            await self._http_session.close()
-        self._poll_task = self._http_session = self._bridge_process = None
-        self._release_platform_lock()
-        self._mark_disconnected()
-        self._close_bridge_log()
-        print(f"[{self.name}] Disconnected")
+        try:
+            await stop_control(self)
+        finally:
+            if not self._bridge_process:
+                print(f"[{self.name}] Disconnecting (external bridge left running)")
+            else:
+                try:
+                    self._terminate_bridge(force=False)
+                    await asyncio.sleep(1)
+                    if self._bridge_process.poll() is None:
+                        self._terminate_bridge(force=True)
+                        # SIGKILL/taskkill /F still takes a moment to be visible to poll(): an in-process
+                        # restart that spawned immediately after raced the dying bridge for the port.
+                        with suppress(subprocess.TimeoutExpired):
+                            await asyncio.to_thread(self._bridge_process.wait, _SIGTERM_GRACE_S)
+                except Exception as e:
+                    print(f"[{self.name}] Error stopping bridge: {e}")
+                if not _IS_WINDOWS and self._bridge_process.poll() is not None:
+                    # Stopped by us; a bridge we failed to stop stays covered by the owner-death supervisor.
+                    # (POSIX only: Windows has no supervised group, and its stop path stays as on main.)
+                    release_process_group_once_empty(self._bridge_process.pid, timeout=0)
+            if self._bridge_process or not getattr(self, "_runtime_status_platform_key", ""):
+                _unlink_quietly(self._session_path / "bridge.pid")
+            await cancel_task(self._poll_task)
+            if self._http_session and not self._http_session.closed:
+                await self._http_session.close()
+            self._poll_task = self._http_session = self._bridge_process = None
+            self._release_platform_lock()
+            self._mark_disconnected()
+            self._close_bridge_log()
+            print(f"[{self.name}] Disconnected")
 
     async def _bridge_unavailable(self) -> Optional[str]:
         if is_held(self):

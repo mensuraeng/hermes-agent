@@ -112,9 +112,14 @@ class Mailbox:
         await asyncio.to_thread(self._write, control, ok=True)
 
     async def serve(self, control):
-        while True:
-            await self.step(control)
-            await asyncio.sleep(1)
+        try:
+            while True:
+                await self.step(control)
+                await asyncio.sleep(1)
+        except Exception:
+            control.fail_closed()
+            self.ok = False
+            raise MaintenanceDenied() from None
 
     def start(self, control):
         self._write(control)
@@ -139,3 +144,6 @@ async def stop_control(owner):
             await mailbox.task
         except asyncio.CancelledError:
             pass
+        except Exception:
+            owner._maintenance.fail_closed()
+            mailbox.ok = False

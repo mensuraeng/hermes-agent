@@ -439,9 +439,10 @@ function enqueueDeliveryStatus(args) {
 
 let sock = null;
 const bindSocketCallbacks = createSocketCallbacks(() => sock);
+const ownerPolicyHash = getArg('owner-policy-sha256', '');
 let ownerPolicy;
 try {
-  ownerPolicy = loadOwnerPolicy(getArg('owner-policy', ''));
+  ownerPolicy = loadOwnerPolicy(getArg('owner-policy', ''), ownerPolicyHash);
 } catch {
   console.error('owner_policy_invalid');
   process.exit(78);
@@ -1326,6 +1327,7 @@ app.get('/health', (req, res) => {
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
+    ownerPolicyHash,
     sendReadReceipts: SEND_READ_RECEIPTS,
     waVersion: waVersion.version ? waVersion.version.join('.') : null,
     waVersionSource: waVersion.source,
