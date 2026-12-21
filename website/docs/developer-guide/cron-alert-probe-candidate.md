@@ -211,9 +211,11 @@ Usar checkout isolado e interpretador de teste, nunca o runtime instalado.
 O runner limpa credenciais e cria homes temporários antes dos imports.
 
 ```bash
-HERMES_PYTHON=/caminho/venv-de-testes/bin/python scripts/run_tests.sh \
+HERMES_PYTHON=/caminho/venv-de-testes/bin/python bash scripts/run_tests.sh \
   tests/cron/test_alert_probe.py tests/cron/test_delivery_queue.py \
-  tests/cron/test_relay_fronted_delivery.py tests/hermes_cli/test_cron_parser_builder.py -q
+  tests/cron/test_relay_fronted_delivery.py tests/hermes_cli/test_cron_parser_builder.py \
+  tests/cron/test_cron_live_delivery_confirmation.py \
+  tests/cron/test_cron_home_target_profile_scope.py -q
 HERMES_PYTHON=/caminho/venv-de-testes/bin/python bash scripts/demo_cron_alert_probe.sh
 python3 -m py_compile cron/alert_probe/*.py hermes_cli/cron.py \
   hermes_cli/subcommands/cron.py cron/scheduler_delivery.py tests/cron/test_alert_probe.py
@@ -230,7 +232,7 @@ dois perfis A → B → A. Isso prova invariantes sintéticas, não entrega ao A
 
 ### Resultado desta preparação (21/12/2026)
 
-- Base do PR: **104 testes passaram**, nos seis arquivos de sonda/fila/rota/parser/
+- Base do PR: **103 testes passaram**, nos seis arquivos de sonda/fila/rota/parser/
   confirmação/perfis; 53 são da candidata. Demo: quatro cenários passaram.
 - Compatibilidade: o mesmo delta foi aplicado em worktree isolada do HEAD
   instalado `f00d0df`, com 76 testes passando nos quatro primeiros arquivos
