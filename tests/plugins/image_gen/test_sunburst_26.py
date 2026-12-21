@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tests.plugins.image_gen.test_sunburst_sse import backend, done, p, PNG  # noqa: F401
+from tests.plugins.image_gen.test_sunburst_sse import backend, done, p, PNG
 
 MODELS = ['gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst']
 

@@ -16,7 +16,7 @@ Also the deterministic conduct rules: noise and injection triage for inbound tex
 
 from __future__ import annotations
 
-import fcntl
+import fcntl  # windows-footgun: ok — POSIX-only group persistence; unsupported import fails closed
 import hashlib
 import hmac
 import json
@@ -150,7 +150,7 @@ class Fila:
         self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.dir, 0o700)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "r+") as f:
+        with os.fdopen(fd, "r+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             os.fchmod(f.fileno(), 0o600)
             raw = f.read()
@@ -175,7 +175,7 @@ class Fila:
                     enviada_em=m.get("enviada_em"), message_id=m.get("message_id"), fechado_em=self.clock(),
                     aprovada_de_primeira=primeira)
         fd = os.open(self.log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, "a") as f:
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
     def _nova(self, st: dict, grupo: str, texto: str, mencao: bool, pai: Optional[dict]) -> dict:

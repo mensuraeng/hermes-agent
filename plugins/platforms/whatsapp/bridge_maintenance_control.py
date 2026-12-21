@@ -10,7 +10,7 @@ import os
 import stat
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -41,14 +41,14 @@ class Command:
             fields.add("expected_hash")
         if set(value) != fields or type(value["sequence"]) is not int or not 0 < value["sequence"] < 2**53:
             raise MaintenanceDenied()
-        expires = datetime.fromisoformat(value["expires_at"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(value["expires_at"])
         command = cls(value["op"], canonical_uuid(value["epoch"]), value["sequence"],
                       canonical_uuid(value["hold_id"]), expires, value.get("expected_hash"))
         command.check_expiry()
         return command
 
     def check_expiry(self):
-        if self.expires_at.tzinfo is None or not 0 < (self.expires_at - datetime.now(timezone.utc)).total_seconds() <= 30:
+        if self.expires_at.tzinfo is None or not 0 < (self.expires_at - datetime.now(UTC)).total_seconds() <= 30:
             raise MaintenanceDenied()
 
 
@@ -57,7 +57,7 @@ class Mailbox:
         self.directory = Path(directory)
         meta = self.directory.lstat()
         if (not self.directory.is_absolute() or self.directory.resolve() != self.directory
-                or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077):
+                or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077):  # windows-footgun: ok — POSIX owner-only mailbox
             raise MaintenanceDenied()
         self.epoch, self.sequence, self.ok = str(uuid4()), 0, True
         self.task = None
@@ -66,7 +66,7 @@ class Mailbox:
         fd = os.open(self.directory / "request.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             meta = os.fstat(fd)
-            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077 or meta.st_size > 4096:
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077 or meta.st_size > 4096:  # windows-footgun: ok — POSIX descriptor and owner validation
                 raise MaintenanceDenied()
             return Command.parse(json.loads(os.read(fd, 4097)))
         finally:
@@ -77,7 +77,7 @@ class Mailbox:
             self.ok = ok
         payload = dict(epoch=self.epoch, sequence=self.sequence, ok=self.ok, pending=pending,
                        held=control.held, phase=control.phase,
-                       observed_at=datetime.now(timezone.utc).isoformat())
+                       observed_at=datetime.now(UTC).isoformat())
         if not self.ok:
             payload["error"] = "bridge_maintenance_denied"
         # No destination, process identity, input echo, exception or configuration in receipts.

@@ -16,7 +16,7 @@ import pytest
 from plugins.platforms.whatsapp import group_minuta as gm
 from plugins.platforms.whatsapp.group_guard import UNLOCK_SENTINEL, GroupRhythm, lock_on
 
-from .test_whatsapp_raquel_groups import GALPAO, GESTAO, RASCUNHO, _adapter, _drain, _unlock, env  # noqa: F401
+from .test_whatsapp_raquel_groups import GALPAO, GESTAO, RASCUNHO, _adapter, _drain, _unlock, env
 
 
 class _Clock:
@@ -217,7 +217,7 @@ def test_cap_two_per_hour_lifted_by_mention(tmp_path):
 
 @pytest.mark.asyncio
 async def test_adapter_cap_corrupt_queue_and_non_text(env, monkeypatch):
-    adapter, calls, tg = _adapter(monkeypatch)
+    adapter, calls, _tg = _adapter(monkeypatch)
     _unlock(env)
     adapter._group_rhythm.count_send(GESTAO)
     adapter._group_rhythm.count_send(GESTAO)
@@ -237,7 +237,7 @@ async def test_adapter_cap_corrupt_queue_and_non_text(env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_adapter_scoped_unlock_keeps_other_group_locked(env, monkeypatch):
-    adapter, calls, tg = _adapter(monkeypatch)
+    adapter, calls, _tg = _adapter(monkeypatch)
     (env / UNLOCK_SENTINEL).write_text(GESTAO)
     assert "aguardando veredito" in (await adapter.send(GESTAO, RASCUNHO)).error
     r = await adapter.send(GALPAO, RASCUNHO)
@@ -248,7 +248,7 @@ async def test_adapter_scoped_unlock_keeps_other_group_locked(env, monkeypatch):
 
 
 def test_triage_noise_injection_normal_and_mention(env, monkeypatch):
-    adapter, calls, tg = _adapter(monkeypatch)
+    adapter, calls, _tg = _adapter(monkeypatch)
     mirrored = []
     monkeypatch.setattr(adapter, "_group_mirror", lambda text: mirrored.append(text))
     assert not adapter._group_triage(GESTAO, {"body": "ok"})

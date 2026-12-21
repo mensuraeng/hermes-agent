@@ -10,7 +10,7 @@ import pytest
 import gateway.run as gateway_run
 from gateway.platforms.helpers import hash_for_log
 from gateway.profile_routing import parse_profile_routes
-from tests.gateway.test_whatsapp_raquel_groups import GALPAO, GESTAO, _adapter, _drain, _unlock, env  # noqa: F401
+from tests.gateway.test_whatsapp_raquel_groups import GALPAO, GESTAO, _adapter, _drain, _unlock, env
 
 ROUTES = parse_profile_routes([
     {"name": "raquel-gestao-de-ativos", "platform": "whatsapp", "chat_id": GESTAO, "profile": "raquel"},

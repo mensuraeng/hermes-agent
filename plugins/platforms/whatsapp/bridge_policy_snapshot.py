@@ -14,7 +14,7 @@ def _read(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         meta = os.fstat(fd)
-        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()  # windows-footgun: ok — owner-only POSIX snapshot; unsupported opens fail closed
                 or meta.st_mode & 0o077 or meta.st_size > 16384):
             raise MaintenanceDenied()
         data = os.read(fd, 16385)

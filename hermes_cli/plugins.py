@@ -809,7 +809,7 @@ def _abrir_raquel_grupos(caminho: Path, flags: int, nome: str) -> int:
         s = os.fstat(fd)
         if not stat.S_ISREG(s.st_mode):
             raise _RecusaProcedencia(f"{nome} não é arquivo regular")
-        if s.st_uid != os.getuid():
+        if s.st_uid != os.getuid():  # windows-footgun: ok — POSIX-only provenance descriptors
             raise _RecusaProcedencia(f"{nome} de outro usuário")
         if s.st_nlink != 1:
             raise _RecusaProcedencia(f"{nome} com {s.st_nlink} links")
@@ -881,7 +881,7 @@ def _gravar_raquel_grupos_procedencia(msg: str) -> None:
 
             def vivo(k: str) -> bool:
                 try:
-                    os.kill(int(k), 0)
+                    os.kill(int(k), 0)  # windows-footgun: ok — POSIX-only flock scope; signal zero probes liveness
                 except PermissionError:
                     return True
                 except (OSError, ValueError):
@@ -924,7 +924,7 @@ def _gravar_raquel_grupos_procedencia(msg: str) -> None:
         logger.warning("raquel_grupos procedência: estado não gravado (%s)", motivo)
 
 
-def _log_raquel_grupos_provenance(plugins: Mapping[str, "LoadedPlugin"]) -> None:
+def _log_raquel_grupos_provenance(plugins: Mapping[str, LoadedPlugin]) -> None:
     """Carry (Raquel nos grupos): registra em INFO, na partida, de onde vieram os comandos ``raquel_grupos_*``
     deste processo (pid, para ligar a linha ao PID servido): realpath do plugin ``raquel-grupos``, sha da listagem dos arquivos (formato e ``sha do
     plugin`` do verificador), sha do manifesto ``raquel_grupos_plugin.sha256`` ao lado do plugin e o arquivo de

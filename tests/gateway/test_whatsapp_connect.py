@@ -21,8 +21,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.config import Platform
+from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import SendResult
+from hermes_constants import get_hermes_home
 
 
 # ---------------------------------------------------------------------------
@@ -43,10 +44,11 @@ def _make_adapter():
 
     adapter = WhatsAppAdapter.__new__(WhatsAppAdapter)
     adapter.platform = Platform.WHATSAPP
-    adapter.config = MagicMock()
+    # Exercise the real empty configuration; MagicMock manufactures policy values.
+    adapter.config = PlatformConfig()
     adapter._bridge_port = 19876
-    adapter._bridge_script = "/tmp/test-bridge.js"
-    adapter._session_path = Path("/tmp/test-wa-session")
+    adapter._bridge_script = str(get_hermes_home() / "synthetic-bridge.js")
+    adapter._session_path = get_hermes_home() / "synthetic-session"
     adapter._profile_home = adapter._session_path.parent  # mirror __init__
     adapter._bridge_log_fh = None
     adapter._bridge_log = None
@@ -68,6 +70,11 @@ def _make_adapter():
     adapter._auto_tts_disabled_chats = set()
     adapter._message_queue = asyncio.Queue()
     adapter._http_session = None
+    # connect() may probe for an existing bridge before spawning the mocked one.
+    # Keep that transport synthetic too, including when the fixture is corrected.
+    adapter._probe_bridge_health = AsyncMock(side_effect=OSError("synthetic probe unavailable"))
+    # This connect fixture owns a synthetic free port; never enumerate host listeners.
+    adapter._unidentified_holder_remains = AsyncMock(return_value=False)
     return adapter
 
 
@@ -593,7 +600,7 @@ class TestNoCredsPreflight:
 
         adapter = WhatsAppAdapter.__new__(WhatsAppAdapter)
         adapter.platform = Platform.WHATSAPP
-        adapter.config = MagicMock()
+        adapter.config = PlatformConfig()
         adapter._bridge_port = 19877
         adapter._web_version_pin = None
         bridge = tmp_path / "bridge.js"

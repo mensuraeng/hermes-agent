@@ -10,7 +10,7 @@ it (``contained=True``) every destination outside the list is refused, DMs inclu
 
 from __future__ import annotations
 
-import fcntl
+import fcntl  # windows-footgun: ok — POSIX-only group persistence; unsupported import fails closed
 import json
 import math
 import os
@@ -132,7 +132,7 @@ class GroupRhythm:
             yield
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600), "r+") as f:
+        with os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8") as f:  # windows-footgun: ok — POSIX-only locked state has canonical BOM-less UTF-8
             fcntl.flock(f, fcntl.LOCK_EX)
             try:
                 self._state = {k: [float(x) for x in v] for k, v in json.loads(f.read() or "{}").items()}
