@@ -4,7 +4,10 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createTrustedOwner, identityCommitment, enqueueOwnerMessage, loadOwnerPolicy, mountTrustedOwner } from './trusted_owner.js';
+import { EventEmitter } from 'node:events';
+import {
+  createTrustedOwner, identityCommitment, enqueueOwnerMessage, loadOwnerPolicy, mountTrustedOwner, createSocketCallbacks,
+} from './trusted_owner.js';
 import { createBridgeAuthMiddleware } from './bridge_auth.js';
 
 function fixture(overrides = {}) {
@@ -20,6 +23,72 @@ function fixture(overrides = {}) {
     isGroup: false, readReceiptKey: { fromMe: false }, body: 'Synthetic inbound', timestamp: time / 1000 });
   return { owner, state, policy, secret, event, advance: delta => { time += delta; } };
 }
+
+test('registration fences old emitter inbound and connection proof after replacement', () => {
+  const f = fixture();
+  const queue = [];
+  const bind = createSocketCallbacks(() => f.state.socket);
+  const old = f.state.socket;
+  old.ev = new EventEmitter();
+  old.user.id = 'UNBOUND_ACCOUNT@synthetic';
+  const stale = bind(old);
+  let observations = 0;
+  const capture = f.owner.capture;
+  const owner = { ...f.owner, capture(...args) { observations++; capture(...args); } };
+  stale.on('messages.upsert', event => enqueueOwnerMessage(queue, event, owner, old));
+  stale.on('connection.update', update => { f.state.connected = update.connection === 'open'; });
+  const replacement = { user: { id: 'ACCOUNT_A@synthetic' }, ev: new EventEmitter() };
+  f.state.socket = replacement;
+  f.state.connected = false;
+  f.owner.reset();
+  // Even before replacement handlers register, the old object is not current.
+  old.ev.emit('connection.update', { connection: 'open' });
+  assert.equal(f.owner.dispatch({ op: 'status' }).status.connected, false);
+  const active = bind(replacement);
+  active.on('connection.update', update => { f.state.connected = update.connection === 'open'; });
+  active.on('messages.upsert', event => enqueueOwnerMessage(queue, event, owner, replacement));
+  replacement.ev.emit('connection.update', { connection: 'open' });
+  old.ev.emit('connection.update', { connection: 'close' });
+  old.ev.emit('messages.upsert', f.event('STALE_INBOUND'));
+  assert.equal(observations, 0, 'stale inbound must not invoke attestation');
+  assert.deepEqual(queue, []);
+  const snapshot = f.owner.dispatch({ op: 'read', chat: 'CUSTOMER' });
+  assert.equal(snapshot.status.connected, true);
+  assert.equal(snapshot.status.number_bound, true);
+  assert.deepEqual(snapshot.messages, []);
+  replacement.ev.emit('messages.upsert', f.event('CURRENT_INBOUND'));
+  assert.equal(observations, 1);
+  assert.equal(queue.length, 1);
+  assert.equal(f.owner.dispatch({ op: 'read', chat: 'CUSTOMER' }).messages[0].id, 'CURRENT_INBOUND');
+});
+
+test('generation invalidates reused socket handlers and suspended continuations', async () => {
+  const f = fixture();
+  const socket = f.state.socket;
+  socket.ev = new EventEmitter();
+  const bind = createSocketCallbacks(() => f.state.socket);
+  const stale = bind(socket);
+  const queue = [];
+  let release;
+  const extraction = new Promise(resolve => { release = resolve; });
+  stale.on('messages.upsert', async () => {
+    const event = await extraction;
+    if (!stale.current()) return;
+    enqueueOwnerMessage(queue, event, f.owner, socket);
+  });
+  const pending = socket.ev.listeners('messages.upsert')[0]();
+  const active = bind(socket); // Same object, different generation.
+  let staleCalls = 0;
+  stale.on('connection.update', () => { staleCalls++; });
+  socket.ev.emit('connection.update', { connection: 'open' });
+  assert.equal(staleCalls, 0);
+  assert.equal(active.current(), true);
+  assert.equal(stale.current(), false);
+  release(f.event('SUSPENDED_INBOUND'));
+  await pending;
+  assert.deepEqual(queue, []);
+  assert.deepEqual(f.owner.dispatch({ op: 'read', chat: 'CUSTOMER' }).messages, []);
+});
 
 test('bounded snapshot survives queue consumption, copies data and fences socket epochs', () => {
   const f = fixture();

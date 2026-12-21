@@ -106,6 +106,25 @@ export function enqueueOwnerMessage(queue, event, owner, sourceSocket) {
   queue.push(event);
 }
 
+// Bind at registration, never at event delivery. The token also fences reuse of
+// the same socket object; identity equality alone does not identify a generation.
+export function createSocketCallbacks(currentSocket) {
+  let generation;
+  return socket => {
+    const token = {};
+    generation = token;
+    const current = () => generation === token && currentSocket() === socket;
+    return Object.freeze({
+      current,
+      on(name, callback) {
+        socket.ev.on(name, (...args) => {
+          if (current()) return callback(...args);
+        });
+      },
+    });
+  };
+}
+
 // Mount only behind the existing owner authentication middleware. Never hand its
 // bearer to the isolated bot; a trusted broker translates the fixed operations.
 export function mountTrustedOwner(app, owner) {
