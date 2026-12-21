@@ -267,7 +267,8 @@ def test_intake_allowlist_takes_only_the_two_groups_without_mention(monkeypatch)
 
 def test_readonly_audit_still_runs_before_every_filter():
     src = (Path(__file__).resolve().parents[2] / "scripts/whatsapp-bridge/bridge.js").read_text()
-    upsert = src[src.index("sock.ev.on('messages.upsert'"):]
+    assert "const intake = bindSocketCallbacks(intakeSocket);" in src
+    upsert = src[src.index("intake.on('messages.upsert'"):]
     assert upsert.index("auditMessageForLeonard(") < upsert.index("if (type !== 'notify'")  # before every filter
     assert "readonly-messages.jsonl" in src
 
