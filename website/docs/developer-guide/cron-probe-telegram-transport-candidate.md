@@ -140,8 +140,9 @@ O JSON confirma `runtime_interfaces_preserved=true`.
 
 Validação em 21/12, sem rede:
 
-- Candidata: **141 testes** em oito arquivos, incluindo 19 casos do adapter,
-  53 da sonda e regressões de roteamento, fila, perfis e transporte normal.
+- Candidata: **142 testes** em nove arquivos, incluindo 19 casos do adapter,
+  53 da sonda, `tests/cron/test_probe_route_readback.py` (readback sintético)
+  e regressões de roteamento, fila, perfis e transporte normal.
 - Cópia isolada do instalado: **118 testes** em seis arquivos, incluindo os
   mesmos 19 casos e o SDK Telegram 22.8 / HTTPX 0.28.1. Não é execução produtiva.
 - Demo sintética normal e falha: queue → resolver/router existentes → entry
