@@ -226,17 +226,16 @@ externo sem criar outro gateway (`hermes_cli/gateway.py:5415`).
    porta 3000, health autenticado connected e versão esperada. Não usar pkill,
    killall, sinal ao grupo ou ao pai. Sessão preservada = mesmo destino e conexão
    sem novo pareamento, não comparar hashes de credenciais mutáveis.
-4. Aceite por metadados: PDF DM de message_id `3EB0024A203872AF92FA22`, 22/12 09:01,
-   e áudio de 18/12 no grupo Gestão de Ativos (Leonard seleciona ID exato sem
-   imprimir conversa). Verificar `:m` único, status saved, arquivo regular sem
-   symlink, 0600, bytes positivos/<= teto, MIME PDF/áudio, isGroup false/true,
-   diretório 0700; áudio `:t` com isGroup true. Não abrir conteúdo ou imprimir body,
-   ID pessoal/caminho completo no recibo. Histórico não é arquivado automaticamente:
-   o PDF antigo sem mediaKey não é recuperável só pelo ID; precisa reentrega
-   completa autorizada, relacionando IDs se mudar. Recuperação ON_DEMAND do áudio
-   antigo gera só `:t` pelo proprietário original; para aceite de retenção precisa
-   upsert completo admitido e não transitório. Ausência de `:m` antes disso é
-   esperada. Sem payload/consentimento, registrar aceite real NÃO EXECUTADO.
+4. Aceite por metadados: selecionar os casos operacionais no roteiro privado
+   `ACEITE-PRIVADO.md`, mantido fora do Git. No material público, usar somente
+   PDF DM `synthetic-pdf-case` e áudio de grupo `synthetic-group-audio-case`.
+   Verificar `:m` único, status saved, arquivo regular sem symlink, 0600,
+   bytes positivos e dentro do teto, MIME PDF/áudio, isGroup false/true e
+   diretório 0700; áudio `:t` com isGroup true. Não abrir conteúdo nem imprimir
+   metadados de cliente no recibo público. Histórico não é arquivado:
+   um documento sem mediaKey precisa de reentrega completa autorizada;
+   ON_DEMAND de áudio gera apenas `:t` pelo proprietário original. Sem payload
+   autorizado, registrar aceite real NÃO EXECUTADO.
 5. Na reentrega admitida, confirmar um `:m` e mesmo tamanho/mtime, sem ler bytes.
    Testar próxima mensagem enquanto STT está pendente; não esperar Whisper para
    entrega. Resultado público só contagens, tipo, tamanho, modo, isGroup e status.
