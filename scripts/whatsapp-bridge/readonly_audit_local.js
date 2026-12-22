@@ -64,5 +64,5 @@ export function makeAuditors({ auditPath, enabled }) {
       audit.append({ ts: new Date().toISOString(), id: key?.id || '', accountKey: 'default', fromMe: Boolean(key?.fromMe), chatId: key?.remoteJid || '', senderId: key?.participant || key?.remoteJid || '', isGroup: String(key?.remoteJid || '').endsWith('@g.us'), messageType: 'protocol', mediaType: '', body: '', eventKind: 'messages.update', updateKeys: Object.keys(upd || {}), status: Number.isFinite(upd?.status) ? upd.status : null, messageTimestamp: upd?.messageTimestamp || null });
     } catch { /* idem */ }
   }
-  return { message, update, health: audit.health };
+  return { message, update, append: audit.append, health: audit.health };
 }

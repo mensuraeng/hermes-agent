@@ -372,6 +372,7 @@ export async function extractBridgeEvent({
   botIds = [],
   isGroup = false,
   downloadMedia,
+  resolveMedia,
   writeMediaFile,
   cacheDirs = {},
   lookupQuotedMedia,
@@ -428,6 +429,14 @@ export async function extractBridgeEvent({
   const mediaFailures = [];
 
   const saveMedia = async ({ mediaMessage, dir, prefix, fallbackExt, fileName: name, type }) => {
+    if (resolveMedia) {
+      const archived = await resolveMedia();
+      if (archived) {
+        if (archived.status === 'saved') mediaUrls.push(archived.mediaPath);
+        else mediaFailures.push(type || 'media');
+        return;
+      }
+    }
     if (!downloadMedia) return;
     try {
       const buf = await downloadMedia(msg);
@@ -444,7 +453,7 @@ export async function extractBridgeEvent({
       // reuploadRequest recovery half is already wired in bridge.js.)
       mediaFailures.push(type || 'media');
       try {
-        console.warn(`[bridge] failed to download inbound ${type || 'media'}:`, err?.message || err);
+        console.warn(`[bridge] failed to download inbound ${type || 'media'}`);
       } catch {}
     }
   };
