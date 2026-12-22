@@ -1,5 +1,5 @@
 import path from 'path';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'fs';
 import { randomBytes } from 'crypto';
 import { format } from 'util';
 
@@ -431,10 +431,15 @@ export async function extractBridgeEvent({
   const saveMedia = async ({ mediaMessage, dir, prefix, fallbackExt, fileName: name, type }) => {
     if (resolveMedia) {
       const archived = await resolveMedia();
-      if (archived) {
-        if (archived.status === 'saved') mediaUrls.push(archived.mediaPath);
-        else mediaFailures.push(type || 'media');
-        return;
+      if (archived?.status === 'saved') {
+        try {
+          // The adapter only accepts its disposable cache roots. Reuse the bytes
+          // already downloaded without exposing the retained archive as a cache.
+          const writer = writeMediaFile || defaultWriteMediaFile;
+          const saved = await writer({ buffer: readFileSync(archived.mediaPath), dir, prefix,
+            ext: mediaExtForMime(mediaMessage?.mimetype, fallbackExt), fileName: name });
+          if (saved) { mediaUrls.push(saved); return; }
+        } catch { /* Retention cannot suppress the normal delivery fallback. */ }
       }
     }
     if (!downloadMedia) return;

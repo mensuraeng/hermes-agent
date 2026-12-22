@@ -65,7 +65,7 @@ async function knownRecords(auditPath) {
     for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
       try {
         const r = JSON.parse(line);
-        if (r.eventKind === 'media.saved') records.set(JSON.stringify([r.chatId, r.id]), r);
+        if (r.eventKind === 'media.saved' || String(r.id || '').endsWith(':t')) records.set(JSON.stringify([r.chatId, r.id]), r);
       } catch { /* Old malformed/partial audit lines are not media receipts. */ }
     }
   } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -102,6 +102,8 @@ async function saveStream({ msg, item, file, directory, maxBytes, download }) {
       while (written < buffer.length) written += fs.writeSync(fd, buffer, written, buffer.length - written);
       size += buffer.length;
     }
+    if (size === 0) refuse('empty_stream');
+    if (item.fileLength != null && size !== declared) refuse('size_mismatch');
     fs.fsyncSync(fd);
     fs.closeSync(fd); fd = undefined;
     privateDirectory(directory);
@@ -120,7 +122,16 @@ async function saveStream({ msg, item, file, directory, maxBytes, download }) {
 export function localAudioTranscriber(script) {
   return (file, auditPath, record) => new Promise((resolve, reject) => {
     execFile('/usr/bin/python3', [script, file, auditPath, JSON.stringify(record)],
-      { timeout: 750000, maxBuffer: 1024, windowsHide: true }, (error) => error ? reject(error) : resolve());
+      { timeout: 750000, maxBuffer: 1024, windowsHide: true }, (error) => {
+        if (error) return reject(error);
+        // The deployed script exits zero even on ffmpeg/Whisper failure. PR #36's
+        // content-free status is the subprocess result contract, never stdout/text.
+        try {
+          const status = fs.readFileSync(path.join(path.dirname(file), 'transcribe.log'), 'utf8');
+          if (!/status=ok\s*$/.test(status)) return reject(new Error('transcription_failed'));
+          resolve();
+        } catch { reject(new Error('transcription_status_unavailable')); }
+      });
   });
 }
 
@@ -136,14 +147,14 @@ async function transcribeCopy({ record, directory, auditPath, transcribe }) {
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 
-/** One archive operation per (chat, id), shared by upserts, history and gateway extraction.
+/** One archive operation per (chat, id), shared by admitted upserts and gateway extraction.
  * Receipts survive restarts; a pending receipt is deliberately never retried automatically.
  * guardAudio/audioOff are optional wrapper capabilities; the stock Baileys has neither.
  */
 export function createReadonlyMediaAudit({ options, auditPath, append, enabled = true,
   groupAllowed = () => false, transcribe, guardAudio = (fn) => fn, audioOff = () => false,
   log = (status) => console.log('[bridge] audit media:', status) }) {
-  const active = new Map();
+  const active = new Map(), transcriptions = new Map(), completed = new Set();
   let known;
   const records = () => (known ||= knownRecords(auditPath));
   const appendRecord = async (record) => {
@@ -190,28 +201,60 @@ export function createReadonlyMediaAudit({ options, auditPath, append, enabled =
     log({ type: media.type, status: record.status, size: record.size || 0 });
     return { record, fresh: true };
   };
-  const audioArchive = guardAudio(async (msg, media, download, state) => {
-    const { record, fresh } = await archive(msg, media, download);
-    state.record = record;
-    if (fresh && record?.status === 'failed') refuse(record.reason);
-    if (fresh && record?.status === 'saved' && transcribe && !record.fromMe) {
+  // Archive policy/storage failures never consume the recovery breaker's budget.
+  const guardedDownload = (download) => async (...args) => {
+    let stream;
+    await guardAudio(async () => { stream = await download(...args); })();
+    if (!stream) throw new Error('audio_download_failed');
+    return {
+      async *[Symbol.asyncIterator]() {
+        try { yield* stream; } catch (error) {
+          await guardAudio(() => { throw error; })();
+          throw error;
+        }
+      },
+      destroy() { stream.destroy?.(); },
+    };
+  };
+  const scheduleTranscription = async (record) => {
+    if (!record || record.status !== 'saved' || record.fromMe || !transcribe || audioOff()) return;
+    const key = JSON.stringify([record.chatId, record.id]);
+    const transcriptKey = JSON.stringify([record.chatId, `${record.id.slice(0, -2)}:t`]);
+    if (completed.has(key) || transcriptions.has(key) || (await records()).has(transcriptKey)) return;
+    const job = Promise.resolve().then(guardAudio(async () => {
       await transcribeCopy({ record, directory: options.directory, auditPath, transcribe });
-    }
-    return record;
-  });
-  return function capture(msg, content, download) {
+    })).catch(() => log({ type: 'audio', status: 'transcription_failed' }))
+      .finally(() => { completed.add(key); transcriptions.delete(key); });
+    transcriptions.set(key, job);
+  };
+  function capture(msg, content, download) {
     const media = description(content);
-    if (!enabled || !media || (String(msg.key?.remoteJid || '').endsWith('@g.us') && !groupAllowed(msg))) return Promise.resolve(null);
+    if (!enabled || !media || !isRetainableMessage(msg)
+        || (String(msg.key?.remoteJid || '').endsWith('@g.us') && !groupAllowed(msg))) return Promise.resolve(null);
     const key = JSON.stringify([msg.key?.remoteJid, msg.key?.id]);
     if (active.has(key)) return active.get(key);
     const job = Promise.resolve().then(async () => {
-      if (media.type !== 'audio') return (await archive(msg, media, download)).record;
-      const state = {};
-      await audioArchive(msg, media, download, state);
-      return state.record || { status: 'failed', reason: 'audio_disabled' };
+      const { record } = await archive(msg, media, media.type === 'audio' ? guardedDownload(download) : download);
+      if (media.type === 'audio') await scheduleTranscription(record);
+      return record;
     }).catch(() => { log({ type: media.type, status: 'failed' }); return { status: 'failed' }; })
       .finally(() => active.delete(key));
     active.set(key, job);
     return job;
-  };
+  }
+  capture.flushTranscriptions = async () => { await Promise.all([...transcriptions.values()]); };
+  return capture;
+}
+
+// Call only after normal intake admission. History has its own cancellable recovery
+// owner; this archive consumes upserts only, never history responses (ON_DEMAND too).
+export function isRetainableMessage(msg) {
+  let content = msg?.message;
+  for (let depth = 0; depth < 8 && content; depth++) {
+    if (content.ephemeralMessage || content.viewOnceMessage || content.viewOnceMessageV2
+        || content.viewOnceMessageV2Extension) return false;
+    if (Object.values(content).some(value => value?.viewOnce || value?.contextInfo?.expiration > 0)) return false;
+    content = content.documentWithCaptionMessage?.message;
+  }
+  return true;
 }

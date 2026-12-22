@@ -1,6 +1,7 @@
 import os
 import shutil
 import socket
+import signal
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -14,7 +15,8 @@ from tests.waiting import async_wait_until
 
 
 @pytest.mark.asyncio
-async def test_real_gateway_restarts_owned_dummy_child_without_stopping_parent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exit_mode", ["http", "sigterm"])
+async def test_real_gateway_restarts_owned_dummy_child_without_stopping_parent(tmp_path, monkeypatch, exit_mode):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'hermes-test-profile'))
     if not shutil.which('node'):
         pytest.skip('Node.js is required for the owned bridge process proof')
@@ -65,9 +67,12 @@ http.createServer((req,res)=>{{
     try:
         assert await first.connect()
         initial_pid = first._bridge_process.pid
-        async with aiohttp.ClientSession() as client:
-            async with client.get(f'http://127.0.0.1:{port}/exit', headers={'Authorization': f'Bearer {first._bridge_token}'}) as response:
-                assert response.status == 200
+        if exit_mode == "sigterm":
+            first._bridge_process.send_signal(signal.SIGTERM)
+        else:
+            async with aiohttp.ClientSession() as client:
+                async with client.get(f'http://127.0.0.1:{port}/exit', headers={'Authorization': f'Bearer {first._bridge_token}'}) as response:
+                    assert response.status == 200
         # The real adapter polling task reports exit and the real runner queues reconnect.
         await async_wait_until(
             lambda: Platform.WHATSAPP in runner._failed_platforms and Platform.WHATSAPP not in runner.adapters,

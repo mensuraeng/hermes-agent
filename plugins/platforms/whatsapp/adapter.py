@@ -9,6 +9,8 @@ import platform
 import re
 import signal
 import subprocess
+
+import httpx
 from contextlib import contextmanager, suppress
 from functools import wraps
 from pathlib import Path
@@ -604,6 +606,7 @@ _BRIDGE_PASSTHROUGH_ENV = (
     "WHATSAPP_MENTION_PATTERNS", "WHATSAPP_FREE_RESPONSE_CHATS", "WHATSAPP_DEBUG",
     "WHATSAPP_FORWARD_OWNER_MESSAGES", "WHATSAPP_MAX_MESSAGE_LENGTH",
     "WHATSAPP_CHUNK_DELAY_MS", "WHATSAPP_SEND_TIMEOUT_MS",
+    "WHATSAPP_READONLY_AUDIT_PATH", "WHATSAPP_READONLY_AUDIT_ENABLED", "WHATSAPP_AUDIT_AUDIO_DIR",
 )
 # Everything a bridge bakes in at startup and never re-reads: the passthrough env plus the keys
 # _bridge_env() resolves itself (mode mirrors the --mode argv). Adoption must verify all of it,
@@ -611,6 +614,7 @@ _BRIDGE_PASSTHROUGH_ENV = (
 _BRIDGE_CONSUMED_ENV = _BRIDGE_PASSTHROUGH_ENV + (
     "WHATSAPP_MODE", "WHATSAPP_REPLY_PREFIX", "WHATSAPP_SEND_READ_RECEIPTS", "WHATSAPP_WEB_VERSION",
     "HERMES_IMAGE_CACHE_DIR", "HERMES_AUDIO_CACHE_DIR", "HERMES_DOCUMENT_CACHE_DIR",
+    "WHATSAPP_AUDIT_MEDIA_DIR", "WHATSAPP_AUDIT_MEDIA_MAX_BYTES",
 )
 _BRIDGE_FINGERPRINT_FILE = "bridge.env-fingerprint"
 _TEXT_INJECT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".log", ".py", ".js", ".ts", ".html", ".css"}
@@ -755,7 +759,17 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         self._poll_task = asyncio.create_task(self._poll_messages())
 
     def _bridge_package_hash(self) -> str:
-        return _file_content_hash(Path(self._bridge_script).parent / "package.json")
+        import hashlib
+        root = Path(self._bridge_script).parent
+        # Fingerprint every local bridge module, including operational wrappers.
+        # Bytes are captured at spawn, so changes cannot be hidden by adoption.
+        sources = {root / "package.json", *root.glob("*.js"), *root.glob("*.mjs")}
+        if self._DEFAULT_BRIDGE_DIR is not None:
+            sources.update(self._DEFAULT_BRIDGE_DIR.glob("*.js"))
+        digest = hashlib.sha256()
+        for source in sorted(sources):
+            digest.update(str(source).encode() + b"\0" + _file_content_hash(source).encode() + b"\0")
+        return digest.hexdigest()
 
     def _adopted_config_matches(self) -> bool:
         """Adopt only a bridge spawned with the env this adapter would use now.
@@ -769,6 +783,12 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         with suppress(OSError):
             recorded = (self._session_path / _BRIDGE_FINGERPRINT_FILE).read_text(encoding="utf-8-sig").strip()
         return bool(recorded) and recorded == _bridge_config_fingerprint(self._bridge_env(), self._bridge_package_hash())
+
+    def _bridge_argv(self, node: str, bridge_env: dict) -> list[str]:
+        return [node, str(self._bridge_script), "--port", str(self._bridge_port),
+                "--session", str(self._session_path), "--mode", bridge_env.get("WHATSAPP_MODE", "self-chat"),
+                "--audit-media-dir", bridge_env["WHATSAPP_AUDIT_MEDIA_DIR"],
+                "--audit-media-max-bytes", bridge_env["WHATSAPP_AUDIT_MEDIA_MAX_BYTES"]]
 
     async def _reuse_running_bridge(self, bridge_path: Path) -> bool:
         """Adopt a connected bridge serving the on-disk bridge.js + the spawn config it was launched with; else say why it restarts."""
@@ -845,6 +865,25 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 bridge_env[_key] = _v
             else:
                 bridge_env.pop(_key, None)
+        extra = self.config.extra if isinstance(self.config.extra, dict) else {}
+        audit_path = extra.get("readonly_audit_path") or bridge_env.get("WHATSAPP_READONLY_AUDIT_PATH")
+        audit_path = Path(audit_path) if audit_path else self._session_path / "readonly-messages.jsonl"
+        if not audit_path.is_absolute():
+            audit_path = self._profile_home / audit_path
+        bridge_env["WHATSAPP_READONLY_AUDIT_PATH"] = str(audit_path.resolve())
+        if "audit_audio_transcribe" in extra:
+            if extra["audit_audio_transcribe"]:
+                bridge_env["WHATSAPP_AUDIT_AUDIO_DIR"] = str(self._session_path / "readonly-media")
+            else:
+                bridge_env.pop("WHATSAPP_AUDIT_AUDIO_DIR", None)
+        media_dir = Path(extra.get("audit_media_dir", self._session_path / "readonly-media"))
+        if not media_dir.is_absolute():
+            media_dir = self._profile_home / media_dir
+        bridge_env["WHATSAPP_AUDIT_MEDIA_DIR"] = str(media_dir.absolute())
+        limit = int(extra.get("audit_media_max_bytes", 25 * 1024 * 1024))
+        if limit <= 0:
+            raise ValueError("audit_media_max_bytes must be positive")
+        bridge_env["WHATSAPP_AUDIT_MEDIA_MAX_BYTES"] = str(limit)
         # bridge.js gates DMs BEFORE Python sees them: it must run the same dm_policy / allow_from the
         # adapter resolved (scoped env → this profile's YAML → default), or a secondary's YAML
         # ``dm_policy: pairing`` runs under the default profile's allowlist and drops valid pairing DMs.
@@ -1046,8 +1085,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 raise RuntimeError("Node.js is no longer available; run `hermes pm install`")
             bridge_env = self._bridge_env()
             self._bridge_process = _spawn_bridge_process(
-                [node, str(bridge_path), "--port", str(self._bridge_port), "--session", str(self._session_path),
-                 "--mode", _wenv("WHATSAPP_MODE", "self-chat")], bridge_log_fh, bridge_env, store_umask)
+                self._bridge_argv(node, bridge_env), bridge_log_fh, bridge_env, store_umask)
             _write_bridge_pidfile(self._session_path, self._bridge_process.pid, self._bridge_port)
             _write_bridge_fingerprint(self._session_path, _bridge_config_fingerprint(bridge_env, self._bridge_package_hash()))
             if not await self._wait_for_bridge():
@@ -1420,16 +1458,16 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 cacher, ext = (cache_image_from_url, ".jpg") if msg_type == MessageType.PHOTO else (cache_audio_from_url, ".ogg")
                 try:
                     url = await cacher(url, ext=ext)
-                    print(f"[{self.name}] Cached user {label}: {url}", flush=True)
-                except Exception as e:
-                    print(f"[{self.name}] Failed to cache {label}: {e}", flush=True)
+                    print(f"[{self.name}] Cached user {label}: saved", flush=True)
+                except (OSError, ValueError, httpx.HTTPError):
+                    print(f"[{self.name}] Failed to cache {label}", flush=True)
                 accepted.append((url, mime))
             elif label is not None and os.path.isabs(url):
                 if _is_allowed_bridge_path(url):
                     accepted.append((url, mime))
-                    print(f"[{self.name}] Using bridge-cached {label}: {url}", flush=True)
+                    print(f"[{self.name}] Using bridge-cached {label}", flush=True)
                 else:
-                    print(f"[{self.name}] Rejected bridge {label} path outside cache dir: {url}", flush=True)
+                    print(f"[{self.name}] Rejected bridge {label} path outside cache dir", flush=True)
             else:
                 accepted.append((url, "unknown"))
         return [u for u, _ in accepted], [m for _, m in accepted]

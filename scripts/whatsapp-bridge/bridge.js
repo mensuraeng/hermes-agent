@@ -663,12 +663,6 @@ async function startSocket() {
     }
   });
 
-  const archiveMedia = (msg) => captureAuditMedia(msg || {}, msg?.message ? getMessageContent(msg) : null,
-    (mediaMsg, format, options, context) => downloadMediaMessage(mediaMsg, format, options,
-      { ...context, reuploadRequest: sock.updateMediaMessage }));
-  sock.ev.on('messaging-history.set', ({ messages }) => {
-    for (const msg of messages || []) void archiveMedia(msg);
-  });
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
@@ -677,7 +671,6 @@ async function startSocket() {
       const chatId = msg?.key?.remoteJid || '';
       const senderId = msg?.key?.participant || chatId;
       auditMessageForLeonard(msg || {}, msg?.message ? getMessageContent(msg) : null, chatId, senderId, chatId.endsWith('@g.us'));
-      void archiveMedia(msg);
     }
     if (type !== 'notify' && type !== 'append') return;
 

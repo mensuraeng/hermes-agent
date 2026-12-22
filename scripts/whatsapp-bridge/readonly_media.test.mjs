@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { auditMediaOptions, createReadonlyMediaAudit } from './readonly_media.js';
+import { auditMediaOptions, createReadonlyMediaAudit, isRetainableMessage, localAudioTranscriber } from './readonly_media.js';
 import { makeAuditors } from './readonly_audit_local.js';
 import { extractBridgeEvent, getMessageContent } from './bridge_helpers.js';
 
@@ -41,15 +41,16 @@ test('a second capture instance never downloads an already claimed pending messa
   assert.equal(f.rows().filter(r => r.id.endsWith(':m')).length, 1);
 });
 
-test('audio archiving and transcription run within the existing optional guard', async (t) => {
+test('audio network and transcription use the existing optional guard', async (t) => {
   let guarded = false, calls = 0;
   const f = fixture(t, {
     guardAudio: fn => async (...args) => { calls++; guarded = true; try { return await fn(...args); } finally { guarded = false; } },
     transcribe: async () => { assert.equal(guarded, true); },
   });
   await capture(f, message('audio', 'group-audio', true), async () => { assert.equal(guarded, true); return f.download(); });
+  await f.capture.flushTranscriptions();
   await capture(f, message('document', 'document'));
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 });
 
 test('the JSONL receipt prevents another download after changing archive directories', async (t) => {
@@ -107,7 +108,9 @@ test('group audio uses the same transcriber and real group flag, retains audio a
     assert(fs.existsSync(saved.mediaPath));
     await capture(f, msg);
     const reopened = { ...f, capture: createReadonlyMediaAudit(f.config) };
+    await f.capture.flushTranscriptions();
     await capture(reopened, msg);
+    await reopened.capture.flushTranscriptions();
   }
   assert.deepEqual(transcriptions.map((r) => r.isGroup), [false, true]);
   assert.equal(f.calls.length, 2);
@@ -136,13 +139,15 @@ test('concurrent delivery, reconnect and history sync share one download, file a
   assert.equal(fs.readdirSync(f.config.options.directory).filter((n) => n.endsWith('.pdf')).length, 1);
 });
 
-test('archive and real gateway helper use one download and the same retained path', async (t) => {
+test('archive and gateway helper use one download and deliver a separate cache copy', async (t) => {
   const f = fixture(t), msg = message();
   const pending = capture(f, msg);
   const event = await extractBridgeEvent({ msg, chatId: msg.key.remoteJid,
     resolveMedia: () => capture(f, msg), downloadMedia: () => { throw Error('second download'); },
-    writeMediaFile: () => { throw Error('second write'); } });
-  assert.equal(event.mediaUrls[0], (await pending).mediaPath);
+    cacheDirs: { document: path.join(f.root, 'document_cache') } });
+  assert.notEqual(event.mediaUrls[0], (await pending).mediaPath);
+  assert.equal(path.dirname(event.mediaUrls[0]), path.join(f.root, 'document_cache'));
+  assert.equal(fs.readFileSync(event.mediaUrls[0], 'utf8'), 'fixture');
   assert.equal(f.calls.length, 1);
 });
 
@@ -215,4 +220,96 @@ test('invalid configuration fails closed', () => {
   for (const maxBytes of [0, -1, 'garbage', Infinity]) {
     assert.throws(() => auditMediaOptions({ directory: '/unused', maxBytes }), /invalid_config/);
   }
+});
+
+
+test('Whisper never holds extraction or the next message in a batch', async (t) => {
+  let release, entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const f = fixture(t, { transcribe: async () => { entered(); await new Promise(resolve => { release = resolve; }); } });
+  const msg = message('audio', 'suspended-stt', true);
+  const event = await extractBridgeEvent({ msg, chatId: msg.key.remoteJid,
+    resolveMedia: () => capture(f, msg), cacheDirs: { audio: path.join(f.root, 'audio_cache') } });
+  await started;
+  try {
+    assert.equal(event.mediaUrls.length, 1);
+    assert.equal((await capture(f, message('document', 'next-message'))).status, 'saved');
+  } finally { release(); await f.capture.flushTranscriptions(); }
+});
+
+test('archive rejection preserves normal delivery fallback', async (t) => {
+  const f = fixture(t), msg = message('document', 'normal', false, { fileLength: 13 });
+  let normalDownloads = 0;
+  const event = await extractBridgeEvent({ msg, chatId: msg.key.remoteJid,
+    resolveMedia: () => capture(f, msg),
+    downloadMedia: async () => { normalDownloads++; return Buffer.from('normal'); },
+    cacheDirs: { document: path.join(f.root, 'document_cache') } });
+  assert.equal(normalDownloads, 1);
+  assert.equal(fs.readFileSync(event.mediaUrls[0], 'utf8'), 'normal');
+});
+
+test('archive policy refusals do not spend the audio breaker failure budget', async (t) => {
+  let failures = 0;
+  const f = fixture(t, { guardAudio: fn => async (...args) => {
+    try { return await fn(...args); } catch { failures++; }
+  } });
+  for (let i = 0; i < 6; i++) {
+    await capture(f, message('audio', `large-${i}`, true, { fileLength: 100 }));
+    await capture(f, message('audio', `mime-${i}`, true, { mimetype: 'unsupported' }));
+  }
+  assert.equal(failures, 0);
+  await capture(f, message('audio', 'network-fail', true), async () => { throw Error('synthetic'); });
+  assert.equal(failures, 1);
+});
+
+test('transient envelopes never enter the durable archive', async (t) => {
+  const f = fixture(t), original = message();
+  for (const envelope of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension']) {
+    const msg = { ...original, message: { documentWithCaptionMessage: { message: { [envelope]: { message: original.message } } } } };
+    assert.equal(isRetainableMessage(msg), false);
+    assert.equal(await capture(f, msg), null);
+  }
+  assert.equal(await capture(f, message('image', 'expiring', false, { contextInfo: { expiration: 100 } })), null);
+  assert.equal(f.calls.length, 0);
+  assert(!fs.existsSync(f.config.options.directory));
+});
+
+test('empty and truncated streams fail before publication and leave no partial media', async (t) => {
+  const f = fixture(t);
+  for (const [id, bytes, declared, reason] of [
+    ['empty', '', 10, 'empty_stream'], ['unknown-empty', '', undefined, 'empty_stream'],
+    ['short', 'abc', 7, 'size_mismatch'], ['long', 'abcdefg', 3, 'size_mismatch'],
+  ]) {
+    const record = await capture(f, message('document', id, false, { fileLength: declared }),
+      async () => Readable.from([Buffer.from(bytes)]));
+    assert.equal(record.reason, reason);
+    assert.equal(record.status, 'failed');
+  }
+  assert(fs.readdirSync(f.config.options.directory).every(name => name.endsWith('.json')));
+});
+
+test('saved audio without a transcript resumes STT after restart without downloading again', async (t) => {
+  const f = fixture(t), msg = message('audio', 'crash-before-stt', true);
+  const saved = await capture(f, msg);
+  let transcripts = 0;
+  const restarted = createReadonlyMediaAudit({ ...f.config, transcribe: async () => { transcripts++; } });
+  assert.equal((await restarted(msg, getMessageContent(msg), f.download)).mediaPath, saved.mediaPath);
+  await restarted.flushTranscriptions();
+  await restarted(msg, getMessageContent(msg), f.download);
+  await restarted.flushTranscriptions();
+  assert.equal(transcripts, 1);
+  assert.equal(f.calls.length, 1);
+});
+
+test('zero-exit transcriber with failed status consumes one guarded transcription failure', async (t) => {
+  const f = fixture(t);
+  const script = path.join(f.root, 'fake-transcriber.py');
+  fs.writeFileSync(script, "import pathlib,sys\n(pathlib.Path(sys.argv[1]).parent/'transcribe.log').write_text('type=audio chars=0 status=failed\\n')\n");
+  let failures = 0;
+  const captureAudio = createReadonlyMediaAudit({ ...f.config, transcribe: localAudioTranscriber(script),
+    guardAudio: fn => async (...args) => { try { return await fn(...args); } catch { failures++; } } });
+  const msg = message('audio', 'failed-whisper', true);
+  assert.equal((await captureAudio(msg, getMessageContent(msg), f.download)).status, 'saved');
+  await captureAudio.flushTranscriptions();
+  assert.equal(failures, 1);
 });
