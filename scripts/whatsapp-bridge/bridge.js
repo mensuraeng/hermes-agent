@@ -20,14 +20,15 @@
  */
 
 import { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import * as baileysCapabilities from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
-import { execFileSync, spawn } from 'child_process';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
 import { createInterface } from 'node:readline/promises';
@@ -37,6 +38,7 @@ import { createOutboundIdTracker } from './outbound_ids.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import { makeAuditors } from './readonly_audit_local.js';
+import { auditMediaOptions, createReadonlyMediaAudit, localAudioTranscriber } from './readonly_media.js';
 import {
   addMentions,
   buildPollPayload,
@@ -278,6 +280,21 @@ mkdirSync(SESSION_DIR, { recursive: true });
 const READONLY_AUDIT_PATH = process.env.WHATSAPP_READONLY_AUDIT_PATH || path.join(SESSION_DIR, 'readonly-messages.jsonl');
 const READONLY_AUDIT_ENABLED = (process.env.WHATSAPP_READONLY_AUDIT_ENABLED || 'true').toLowerCase() !== 'false';
 const __audit = makeAuditors({ auditPath: READONLY_AUDIT_PATH, enabled: READONLY_AUDIT_ENABLED });
+const captureAuditMedia = createReadonlyMediaAudit({
+  options: auditMediaOptions({
+    directory: getArg('audit-media-dir', path.join(SESSION_DIR, 'readonly-media')),
+    maxBytes: getArg('audit-media-max-bytes', 25 * 1024 * 1024),
+  }),
+  auditPath: READONLY_AUDIT_PATH, append: __audit.append, enabled: READONLY_AUDIT_ENABLED,
+  groupAllowed: (msg) => matchesInboundWhatsAppGroup({
+    chatId: msg.key.remoteJid, groupPolicy: WHATSAPP_GROUP_POLICY,
+    groupAllowedUsers: GROUP_ALLOWED_USERS, sessionDir: SESSION_DIR,
+  }),
+  transcribe: process.env.WHATSAPP_AUDIT_AUDIO_DIR
+    ? localAudioTranscriber(path.join(process.env.HOME || '', '.hermes/scripts/whatsapp_audio_transcribe_audit.py')) : undefined,
+  // The labels wrapper exports its existing breaker. No wrapper means stock Baileys behavior.
+  guardAudio: baileysCapabilities.safe, audioOff: baileysCapabilities.audioOff,
+});
 function auditMessageForLeonard(msg, content, chatId, senderId, isGroup) { __audit.message(msg, content, chatId, senderId, isGroup); }
 function auditUpdateForLeonard(key, update) { __audit.update(key, update); }
 
@@ -654,20 +671,6 @@ async function startSocket() {
       const chatId = msg?.key?.remoteJid || '';
       const senderId = msg?.key?.participant || chatId;
       auditMessageForLeonard(msg || {}, msg?.message ? getMessageContent(msg) : null, chatId, senderId, chatId.endsWith('@g.us'));
-      // Optional local transcription for direct inbound audio only; no forwarding or typing.
-      try {
-        const auditAudioDir = process.env.WHATSAPP_AUDIT_AUDIO_DIR || '';
-        const content = msg?.message ? getMessageContent(msg) : null;
-        if (auditAudioDir && READONLY_AUDIT_ENABLED && content?.audioMessage && !msg?.key?.fromMe && !chatId.endsWith('@g.us')) {
-          downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }).then((buffer) => {
-            mkdirSync(auditAudioDir, { recursive: true });
-            const file = path.join(auditAudioDir, `${(msg.key.id || 'aud').replace(/[^A-Za-z0-9_-]/g, '')}.ogg`);
-            writeFileSync(file, buffer, { mode: 0o600 });
-            const record = { ts: new Date().toISOString(), id: msg.key?.id || '', accountKey: 'default', fromMe: false, chatId, senderId, isGroup: false };
-            spawn('/usr/bin/python3', [path.join(process.env.HOME || '', '.hermes/scripts/whatsapp_audio_transcribe_audit.py'), file, READONLY_AUDIT_PATH, JSON.stringify(record)], { detached: true, stdio: 'ignore' }).unref();
-          }).catch((err) => console.warn('[bridge] audio download failed:', err?.message));
-        }
-      } catch (err) { console.warn('[bridge] audio audit hook failed:', err?.message); }
     }
     if (type !== 'notify' && type !== 'append') return;
 
@@ -882,6 +885,9 @@ async function startSocket() {
         botIds,
         isGroup,
         downloadMedia: async (mediaMsg) => downloadMediaMessage(mediaMsg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }),
+        resolveMedia: () => captureAuditMedia(msg, getMessageContent(msg),
+          (mediaMsg, format, options, context) => downloadMediaMessage(mediaMsg, format, options,
+            { ...context, reuploadRequest: sock.updateMediaMessage })),
         cacheDirs: {
           image: IMAGE_CACHE_DIR,
           document: DOCUMENT_CACHE_DIR,
@@ -1314,7 +1320,7 @@ if (PAIR_ONLY) {
     emitPairEvent({ event: 'started', session: SESSION_DIR });
   } else {
     console.log('📱 WhatsApp pairing mode');
-    console.log(`📁 Session: ${SESSION_DIR}`);
+    console.log('📁 Session configured');
     console.log();
   }
   startSocket().catch((err) => {
@@ -1332,9 +1338,9 @@ if (PAIR_ONLY) {
   }
   const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
-    console.log(`📁 Session stored in: ${SESSION_DIR}`);
+    console.log('📁 Session storage configured');
     if (ALLOWED_USERS.size > 0) {
-      console.log(`🔒 Allowed users: ${Array.from(ALLOWED_USERS).join(', ')}`);
+      console.log(`🔒 Allowed users: ${ALLOWED_USERS.size}`);
     } else if (WHATSAPP_MODE === 'self-chat') {
       console.log(`🔒 Self-chat mode — only your own messages to yourself are processed.`);
     } else if (WHATSAPP_MODE === 'bot' && WHATSAPP_DM_POLICY === 'pairing') {

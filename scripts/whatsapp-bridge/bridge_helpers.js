@@ -1,5 +1,5 @@
 import path from 'path';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, writeFileSync, readFileSync } from 'fs';
 import { randomBytes } from 'crypto';
 import { format } from 'util';
 
@@ -372,6 +372,7 @@ export async function extractBridgeEvent({
   botIds = [],
   isGroup = false,
   downloadMedia,
+  resolveMedia,
   writeMediaFile,
   cacheDirs = {},
   lookupQuotedMedia,
@@ -428,6 +429,19 @@ export async function extractBridgeEvent({
   const mediaFailures = [];
 
   const saveMedia = async ({ mediaMessage, dir, prefix, fallbackExt, fileName: name, type }) => {
+    if (resolveMedia) {
+      const archived = await resolveMedia();
+      if (archived?.status === 'saved') {
+        try {
+          // The adapter only accepts its disposable cache roots. Reuse the bytes
+          // already downloaded without exposing the retained archive as a cache.
+          const writer = writeMediaFile || defaultWriteMediaFile;
+          const saved = await writer({ buffer: readFileSync(archived.mediaPath), dir, prefix,
+            ext: mediaExtForMime(mediaMessage?.mimetype, fallbackExt), fileName: name });
+          if (saved) { mediaUrls.push(saved); return; }
+        } catch { /* Retention cannot suppress the normal delivery fallback. */ }
+      }
+    }
     if (!downloadMedia) return;
     try {
       const buf = await downloadMedia(msg);
@@ -444,7 +458,7 @@ export async function extractBridgeEvent({
       // reuploadRequest recovery half is already wired in bridge.js.)
       mediaFailures.push(type || 'media');
       try {
-        console.warn(`[bridge] failed to download inbound ${type || 'media'}:`, err?.message || err);
+        console.warn(`[bridge] failed to download inbound ${type || 'media'}`);
       } catch {}
     }
   };

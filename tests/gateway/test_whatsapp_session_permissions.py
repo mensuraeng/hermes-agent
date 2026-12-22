@@ -73,7 +73,11 @@ def _connectable_adapter(host, tmp_path, monkeypatch):
     adapter._ensure_bridge_deps = MagicMock(return_value=True)
     adapter._reuse_running_bridge = AsyncMock(return_value=False)
     adapter._wait_bridge_port_free = AsyncMock(return_value=True)
-    adapter._bridge_env = lambda: dict(os.environ)
+    adapter._bridge_env = lambda: dict(
+        os.environ,
+        WHATSAPP_AUDIT_MEDIA_DIR=str(adapter._session_path / "readonly-media"),
+        WHATSAPP_AUDIT_MEDIA_MAX_BYTES=str(25 * 1024 * 1024),
+    )
     return adapter
 
 
